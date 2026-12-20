@@ -1,0 +1,12 @@
+#!/bin/sh
+# load the ported mediatek video decoder and start the stock vpud daemon in its android chroot.
+# the daemon must run with the process name "v3avpud": the kernel driver matches it by name.
+R=/opt/android-vpud
+set -e
+lsmod | grep -q '^jelly_vcu ' || insmod /usr/lib/jelly/jelly-vcu.ko
+lsmod | grep -q '^jelly_vcodec_dec ' || insmod /usr/lib/jelly/jelly-vcodec-dec.ko
+for m in dev proc sys; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
+ln -sf v3avpud.mt6789 $R/vendor/bin/v3avpud
+pidof v3avpud >/dev/null && exit 0
+export LD_LIBRARY_PATH=/vendor/lib/mt6789:/vendor/lib:/vendor/lib/vndk:/system/lib
+exec chroot $R /vendor/bin/v3avpud -f

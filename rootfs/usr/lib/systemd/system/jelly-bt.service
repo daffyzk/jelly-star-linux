@@ -1,0 +1,14 @@
+[Unit]
+Description=Jelly Star CONNSYS Bluetooth (stpbt to BlueZ bridge)
+Requires=jelly-connsys.service
+After=jelly-connsys.service
+Before=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/jelly/jelly-bt.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

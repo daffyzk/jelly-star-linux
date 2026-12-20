@@ -1,0 +1,178 @@
+Subject: drm/panel: st7701: add the Zhunyi Z30043 480x854 panel (Jelly Star)
+
+Init sequence and timings for the Jelly Star's 3 inch ST7701S panel.
+---
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7701.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7701.c
+@@ -128,6 +128,16 @@
+ 
+ 	/* GIP sequence, fully custom and undocumented. */
+ 	void		(*gip_sequence)(struct st7701 *st7701);
++
++	/*
++	 * optional: replaces the generic register setup computed from the
++	 * fields above, for panels whose vendor values do not map onto them.
++	 * runs after reset; must end in command2 bank 0 or command1.
++	 */
++	void		(*init_sequence)(struct st7701 *st7701);
++
++	/* dsi mode flags, 0 means the driver default (burst video) */
++	unsigned long	mode_flags;
+ };
+ 
+ struct st7701 {
+@@ -559,7 +569,10 @@
+ 	gpiod_set_value(st7701->reset, 1);
+ 	msleep(150);
+ 
+-	st7701_init_sequence(st7701);
++	if (st7701->desc->init_sequence)
++		st7701->desc->init_sequence(st7701);
++	else
++		st7701_init_sequence(st7701);
+ 
+ 	if (st7701->desc->gip_sequence)
+ 		st7701->desc->gip_sequence(st7701);
+@@ -1268,6 +1281,120 @@
+ 	drm_panel_unprepare(&st7701->panel);
+ }
+ 
++/*
++ * zhunyi z30043: 3.0" 480x854 st7701s module in the unihertz jelly star.
++ * register values, order and delays are from the vendor driver
++ * (panel-ST7701S_Z30043.ko, lcm_prepare). the vendor gamma and power values
++ * do not all map onto the generic fields (porch and inversion registers
++ * differ from what the mode implies), so the sequence is replayed as-is.
++ */
++static void z30043_init_sequence(struct st7701 *st7701)
++{
++	ST7701_WRITE(st7701, MIPI_DCS_EXIT_SLEEP_MODE, 0x00);
++	msleep(st7701->sleep_delay);
++	ST7701_WRITE(st7701, MIPI_DCS_SET_ADDRESS_MODE, 0x10);
++
++	/* command2, bk0 */
++	st7701_switch_cmd_bkx(st7701, true, 0);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK0_LNESET, 0xe9, 0x03);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK0_PORCTRL, 0x0e, 0x0c);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK0_INVSEL, 0x07, 0x06);
++	ST7701_WRITE(st7701, 0xc7, 0x00);
++	ST7701_WRITE(st7701, 0xcc, 0x30);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK0_PVGAMCTRL, 0x00, 0x16, 0x1e, 0x0f,
++		     0x13, 0x07, 0x0c, 0x09, 0x09, 0x26, 0x04, 0x11, 0x0f, 0x27,
++		     0x2d, 0x13);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK0_NVGAMCTRL, 0x00, 0x16, 0x1e, 0x0f,
++		     0x13, 0x07, 0x0c, 0x09, 0x09, 0x26, 0x04, 0x11, 0x0f, 0x27,
++		     0x2d, 0x13);
++
++	/* command2, bk1 */
++	st7701_switch_cmd_bkx(st7701, true, 1);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_VRHS, 0x7d);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_VCOM, 0x26);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_VGHSS, 0x81);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_TESTCMD, 0x80);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_VGLS, 0x49);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_PWCTLR1, 0x87);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_PWCTLR2, 0x33);
++	ST7701_WRITE(st7701, 0xba, 0x00);
++	ST7701_WRITE(st7701, 0xbb, 0x00);
++	ST7701_WRITE(st7701, 0xbc, 0x00);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_SPD1, 0x78);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_SPD2, 0x78);
++	ST7701_WRITE(st7701, ST7701_CMD2_BK1_MIPISET1, 0x88);
++	msleep(10);
++}
++
++static void z30043_gip_sequence(struct st7701 *st7701)
++{
++	ST7701_WRITE(st7701, 0xe0, 0x00, 0x00, 0x02);
++	ST7701_WRITE(st7701, 0xe1, 0x03, 0xa0, 0x05, 0xa0, 0x02, 0xa0, 0x04,
++		     0xa0, 0x00, 0x22, 0x22);
++	ST7701_WRITE(st7701, 0xe2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		     0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
++	ST7701_WRITE(st7701, 0xe3, 0x00, 0x00, 0x33, 0x33);
++	ST7701_WRITE(st7701, 0xe4, 0x44, 0x44);
++	ST7701_WRITE(st7701, 0xe5, 0x06, 0x6a, 0xa0, 0xa0, 0x08, 0x6c, 0xa0,
++		     0xa0, 0x0a, 0x6e, 0xa0, 0xa0, 0x0c, 0x70, 0xa0, 0xa0);
++	ST7701_WRITE(st7701, 0xe6, 0x00, 0x00, 0x33, 0x33);
++	ST7701_WRITE(st7701, 0xe7, 0x44, 0x44);
++	ST7701_WRITE(st7701, 0xe8, 0x05, 0x69, 0xa0, 0xa0, 0x07, 0x6b, 0xa0,
++		     0xa0, 0x09, 0x6d, 0xa0, 0xa0, 0x0b, 0x6f, 0xa0, 0xa0);
++	ST7701_WRITE(st7701, 0xeb, 0x00, 0x02, 0xe4, 0xe4, 0x11, 0x00, 0x00);
++	ST7701_WRITE(st7701, 0xed, 0xab, 0xff, 0x54, 0x76, 0x01, 0xff, 0xff,
++		     0xff, 0xff, 0xff, 0xff, 0x10, 0x67, 0x45, 0xff, 0xba);
++	/*
++	 * the vendor table really sends 0xff here; other st7701s sequences
++	 * write these bytes to 0xef. kept as shipped, since that is what the
++	 * panel runs on stock firmware.
++	 */
++	ST7701_WRITE(st7701, ST7701_CMD2BKX_SEL, 0x10, 0x0d, 0x04, 0x08, 0x3f,
++		     0x1f);
++	st7701_switch_cmd_bkx(st7701, true, 3);
++	ST7701_WRITE(st7701, 0xe5, 0xe4);
++	ST7701_WRITE(st7701, 0xef, 0x08);
++}
++
++/*
++ * vendor timings at the link rate lk leaves running: 696 Mbps on one lane
++ * (mipi-tx pcw 0x6b13b13b, posdiv 4), i.e. a 29.0 MHz pixel clock for
++ * rgb888, so 29.0 MHz / (522 * 894) = 62.1 Hz. the vendor mode says 28 MHz,
++ * but the dsi handoff derives the link rate from this clock, so it must
++ * match what the phy is actually running.
++ */
++static const struct drm_display_mode z30043_mode = {
++	.clock		= 29000,
++
++	.hdisplay	= 480,
++	.hsync_start	= 480 + 16,
++	.hsync_end	= 480 + 16 + 10,
++	.htotal		= 480 + 16 + 10 + 16,
++
++	.vdisplay	= 854,
++	.vsync_start	= 854 + 18,
++	.vsync_end	= 854 + 18 + 2,
++	.vtotal		= 854 + 18 + 2 + 20,
++
++	.width_mm	= 38,
++	.height_mm	= 67,
++
++	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++};
++
++static const struct st7701_panel_desc z30043_desc = {
++	.mode = &z30043_mode,
++	.lanes = 1,
++	.format = MIPI_DSI_FMT_RGB888,
++	.panel_sleep_delay = 0,
++	.init_sequence = z30043_init_sequence,
++	.gip_sequence = z30043_gip_sequence,
++	/* non-burst sync-event video, as lk and the vendor driver run it */
++	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_LPM |
++		      MIPI_DSI_CLOCK_NON_CONTINUOUS |
++		      MIPI_DSI_MODE_NO_EOT_PACKET,
++};
++
+ static int st7701_probe(struct device *dev, int connector_type)
+ {
+ 	const struct st7701_panel_desc *desc;
+@@ -1342,8 +1469,11 @@
+ 	if (!st7701->desc->lanes)
+ 		return dev_err_probe(&dsi->dev, -EINVAL, "This panel is not for MIPI DSI\n");
+ 
+-	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
+-			  MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
++	if (st7701->desc->mode_flags)
++		dsi->mode_flags = st7701->desc->mode_flags;
++	else
++		dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
++				  MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
+ 	dsi->format = st7701->desc->format;
+ 	dsi->lanes = st7701->desc->lanes;
+ 
+@@ -1390,6 +1520,7 @@
+ 	{ .compatible = "elida,kd50t048a", .data = &kd50t048a_desc },
+ 	{ .compatible = "techstar,ts8550b", .data = &ts8550b_desc },
+ 	{ .compatible = "winstar,wf40eswaa6mnn0", .data = &wf40eswaa6mnn0_desc },
++	{ .compatible = "zhunyi,z30043", .data = &z30043_desc },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, st7701_dsi_of_match);

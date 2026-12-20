@@ -1,0 +1,19 @@
+Subject: media: add JELLY_VCODEC_DEPS for the out-of-tree video decoder port
+
+Selects the videobuf2 dma-contig and mem2mem helpers that kernel/modules/jelly-vcodec needs.
+---
+--- a/drivers/media/v4l2-core/Kconfig
++++ b/drivers/media/v4l2-core/Kconfig
+@@ -86,3 +86,12 @@
+ config V4L2_ISP
+ 	tristate
+ 	depends on VIDEOBUF2_CORE
++
++config JELLY_VCODEC_DEPS
++	bool "Helpers for the out-of-tree Jelly Star vendor video decoder port"
++	depends on VIDEO_DEV
++	select VIDEOBUF2_DMA_CONTIG
++	select V4L2_MEM2MEM_DEV
++	help
++	  Builds the videobuf2 dma-contig and mem2mem helpers used by
++	  kernel/jelly-vcodec (MediaTek's vcu + vcodec decoder for MT6789).

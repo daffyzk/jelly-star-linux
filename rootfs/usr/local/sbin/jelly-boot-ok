@@ -1,0 +1,4 @@
+#!/bin/sh
+# the initramfs counts switch_root attempts in this file and falls back to its own
+# telnet shell after two failures. reaching multi-user means this boot worked.
+rm -f /.jelly-boot-attempts

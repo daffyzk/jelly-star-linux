@@ -1,0 +1,333 @@
+Subject: power: supply: add a read-only O2Micro OZ8806 battery monitor driver
+
+Voltage, current and temperature from the OZ8806 gauge, state of charge from the
+simple-battery OCV table. Reverse engineered from the register use of the vendor driver.
+---
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -1145,6 +1145,15 @@
+ 	  Microsoft Surface devices, i.e. Surface Pro 7, Surface Laptop 3,
+ 	  Surface Book 3, and Surface Laptop Go.
+ 
++config BATTERY_OZ8806
++	tristate "O2Micro OZ8806 battery monitor"
++	depends on I2C
++	help
++	  Read-only driver for the O2Micro OZ8806 battery front end found in
++	  some MediaTek phones (Unihertz Jelly Star). Reports cell voltage,
++	  current and temperature; capacity comes from the monitored-battery
++	  OCV table.
++
+ config BATTERY_UG3105
+ 	tristate "uPI uG3105 battery monitor driver"
+ 	depends on I2C
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -130,6 +130,7 @@
+ obj-$(CONFIG_BATTERY_SURFACE)	+= surface_battery.o
+ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_CHARGER_SURFACE_RT) += surface-rt-ec.o
++obj-$(CONFIG_BATTERY_OZ8806)	+= oz8806_battery.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+--- a/drivers/power/supply/oz8806_battery.c
++++ b/drivers/power/supply/oz8806_battery.c
+@@ -0,0 +1,297 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * O2Micro OZ8806 battery monitor, read-only.
++ *
++ * the chip is an analog front end: it measures cell voltage, current through
++ * a sense resistor and an ntc voltage. the vendor driver runs its own gas
++ * gauge on top; here capacity comes from the monitored-battery ocv table with
++ * a simple ir drop correction, which is good enough for a status bar.
++ *
++ * register layout and scaling were taken from the vendor oz18806.ko shipped
++ * on the unihertz jelly star (afe_read_cell_volt/current/cell_temp):
++ *   0x0c ntc voltage  s16 word, value in bits 15..4, 2.5 mV per step
++ *   0x0e cell voltage s16 word, value in bits 15..4, 2.5 mV per step
++ *   0x12 current      s16 word, mA = raw * 7.81 uV * 10 / rsense_uohm / 4
++ * the register space mirrors every 0x20 bytes. this driver never writes.
++ */
++
++#include <linux/i2c.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++
++#define OZ8806_REG_NTC		0x0c
++#define OZ8806_REG_VCELL	0x0e
++#define OZ8806_REG_CURRENT	0x12
++
++#define OZ8806_VLSB_UV		2500	/* adc step for vcell and ntc */
++#define OZ8806_ILSB_NV		7810	/* current adc step across rsense */
++
++/* ntc divider as configured by the vendor driver: pull-up to 1.8 V */
++#define OZ8806_NTC_PULLUP_OHM	24000
++#define OZ8806_NTC_VREF_MV	1800
++
++struct oz8806_ntc_point {
++	u32 ohm;
++	int celsius;
++};
++
++/* vendor cell_temp_data, resistance rising as temperature falls */
++static const struct oz8806_ntc_point oz8806_ntc[] = {
++	{ 701, 115 }, { 721, 113 }, { 755, 105 }, { 908, 100 }, { 1024, 95 },
++	{ 1158, 90 }, { 1314, 85 }, { 1496, 80 }, { 1710, 75 }, { 1962, 70 },
++	{ 2261, 65 }, { 2615, 60 }, { 3039, 55 }, { 3547, 50 }, { 4160, 45 },
++	{ 4903, 40 }, { 5809, 35 }, { 6921, 30 }, { 8295, 25 }, { 10000, 20 },
++	{ 12133, 15 }, { 14820, 10 }, { 18234, 5 }, { 22594, 0 },
++	{ 28223, -5 }, { 35548, -10 }, { 45168, -15 }, { 57926, -20 },
++};
++
++struct oz8806 {
++	struct i2c_client *client;
++	struct power_supply *psy;
++	struct power_supply_battery_info *info;
++	u32 rsense_uohm;
++};
++
++static int oz8806_read_s16(struct oz8806 *oz, u8 reg, s16 *val)
++{
++	int ret = i2c_smbus_read_word_data(oz->client, reg);
++
++	if (ret < 0)
++		return ret;
++	*val = (s16)ret;
++	return 0;
++}
++
++/* vcell and ntc: 12 bit signed value in the upper bits */
++static int oz8806_read_adc_uv(struct oz8806 *oz, u8 reg, int *uv)
++{
++	s16 raw;
++	int ret = oz8806_read_s16(oz, reg, &raw);
++
++	if (ret)
++		return ret;
++	*uv = (raw / 16) * OZ8806_VLSB_UV;
++	return 0;
++}
++
++static int oz8806_read_current_ua(struct oz8806 *oz, int *ua)
++{
++	s16 raw;
++	int ret = oz8806_read_s16(oz, OZ8806_REG_CURRENT, &raw);
++
++	if (ret)
++		return ret;
++	/* vendor: raw * 781 * 10 / rsense_uohm / 4 mA, here scaled to uA */
++	*ua = div_s64((s64)raw * OZ8806_ILSB_NV * 1000, (s64)oz->rsense_uohm * 4);
++	return 0;
++}
++
++static int oz8806_read_temp(struct oz8806 *oz, int *decidegc)
++{
++	int uv, mv, i, ret;
++	u32 ohm;
++
++	ret = oz8806_read_adc_uv(oz, OZ8806_REG_NTC, &uv);
++	if (ret)
++		return ret;
++	mv = uv / 1000;
++	if (mv <= 0 || mv >= OZ8806_NTC_VREF_MV)
++		return -ENODATA;
++	ohm = (u32)mv * OZ8806_NTC_PULLUP_OHM / (OZ8806_NTC_VREF_MV - mv);
++
++	if (ohm <= oz8806_ntc[0].ohm) {
++		*decidegc = oz8806_ntc[0].celsius * 10;
++		return 0;
++	}
++	for (i = 1; i < ARRAY_SIZE(oz8806_ntc); i++) {
++		const struct oz8806_ntc_point *lo = &oz8806_ntc[i - 1];
++		const struct oz8806_ntc_point *hi = &oz8806_ntc[i];
++
++		if (ohm <= hi->ohm) {
++			/* linear between the two points, in tenths of a degree */
++			*decidegc = lo->celsius * 10 +
++				(int)(ohm - lo->ohm) * (hi->celsius - lo->celsius) * 10 /
++				(int)(hi->ohm - lo->ohm);
++			return 0;
++		}
++	}
++	*decidegc = oz8806_ntc[ARRAY_SIZE(oz8806_ntc) - 1].celsius * 10;
++	return 0;
++}
++
++static int oz8806_capacity(struct oz8806 *oz, int *percent)
++{
++	int uv, ua, ret, ocv;
++	s64 drop;
++
++	if (!oz->info || !oz->info->ocv_table_size[0])
++		return -ENODATA;
++	ret = oz8806_read_adc_uv(oz, OZ8806_REG_VCELL, &uv);
++	if (ret)
++		return ret;
++	ret = oz8806_read_current_ua(oz, &ua);
++	if (ret)
++		return ret;
++	/* remove the ir drop: discharging pulls the terminal voltage down */
++	drop = div_s64((s64)ua * oz->info->factory_internal_resistance_uohm, 1000000);
++	ocv = uv - (int)drop;
++	*percent = clamp(power_supply_batinfo_ocv2cap(oz->info, ocv, 25), 0, 100);
++	return 0;
++}
++
++static int oz8806_status(struct oz8806 *oz, int *status)
++{
++	union power_supply_propval chg;
++	int ua, ret;
++
++	/*
++	 * the charger knows best whether it is charging or done; follow it
++	 * while it is online, otherwise we are running from the battery.
++	 */
++	ret = power_supply_get_property_from_supplier(oz->psy,
++			POWER_SUPPLY_PROP_ONLINE, &chg);
++	if (!ret && chg.intval) {
++		ret = power_supply_get_property_from_supplier(oz->psy,
++				POWER_SUPPLY_PROP_STATUS, &chg);
++		if (!ret) {
++			*status = chg.intval;
++			return 0;
++		}
++	}
++
++	ret = oz8806_read_current_ua(oz, &ua);
++	if (ret)
++		return ret;
++	*status = ua > 50000 ? POWER_SUPPLY_STATUS_CHARGING :
++			       POWER_SUPPLY_STATUS_DISCHARGING;
++	return 0;
++}
++
++static int oz8806_get_property(struct power_supply *psy,
++			       enum power_supply_property psp,
++			       union power_supply_propval *val)
++{
++	struct oz8806 *oz = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		return oz8806_status(oz, &val->intval);
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		return oz8806_read_adc_uv(oz, OZ8806_REG_VCELL, &val->intval);
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		return oz8806_read_current_ua(oz, &val->intval);
++	case POWER_SUPPLY_PROP_TEMP:
++		return oz8806_read_temp(oz, &val->intval);
++	case POWER_SUPPLY_PROP_CAPACITY:
++		return oz8806_capacity(oz, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		if (!oz->info || oz->info->charge_full_design_uah < 0)
++			return -ENODATA;
++		val->intval = oz->info->charge_full_design_uah;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN:
++		if (!oz->info || oz->info->voltage_min_design_uv < 0)
++			return -ENODATA;
++		val->intval = oz->info->voltage_min_design_uv;
++		return 0;
++	case POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN:
++		if (!oz->info || oz->info->voltage_max_design_uv < 0)
++			return -ENODATA;
++		val->intval = oz->info->voltage_max_design_uv;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const enum power_supply_property oz8806_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
++	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
++};
++
++static const struct power_supply_desc oz8806_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = oz8806_props,
++	.num_properties = ARRAY_SIZE(oz8806_props),
++	.get_property = oz8806_get_property,
++};
++
++static int oz8806_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct power_supply_config cfg = {};
++	struct oz8806 *oz;
++	int uv, ret;
++
++	oz = devm_kzalloc(dev, sizeof(*oz), GFP_KERNEL);
++	if (!oz)
++		return -ENOMEM;
++	oz->client = client;
++
++	oz->rsense_uohm = 10000;
++	device_property_read_u32(dev, "o2micro,rsense-micro-ohms", &oz->rsense_uohm);
++	if (!oz->rsense_uohm)
++		return dev_err_probe(dev, -EINVAL, "rsense must not be zero\n");
++
++	/* a plain read doubles as the presence check */
++	ret = oz8806_read_adc_uv(oz, OZ8806_REG_VCELL, &uv);
++	if (ret)
++		return dev_err_probe(dev, ret, "no response from the chip\n");
++
++	cfg.drv_data = oz;
++	cfg.fwnode = dev_fwnode(dev);
++	oz->psy = devm_power_supply_register(dev, &oz8806_desc, &cfg);
++	if (IS_ERR(oz->psy))
++		return dev_err_probe(dev, PTR_ERR(oz->psy), "failed to register\n");
++
++	ret = power_supply_get_battery_info(oz->psy, &oz->info);
++	if (ret) {
++		dev_warn(dev, "no monitored-battery info (%d), capacity unavailable\n", ret);
++		oz->info = NULL;
++	}
++
++	dev_info(dev, "cell %d mV\n", uv / 1000);
++	return 0;
++}
++
++static const struct of_device_id oz8806_of_match[] = {
++	{ .compatible = "o2micro,oz8806" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, oz8806_of_match);
++
++static const struct i2c_device_id oz8806_id[] = {
++	{ "oz8806" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, oz8806_id);
++
++static struct i2c_driver oz8806_driver = {
++	.driver = {
++		.name = "oz8806",
++		.of_match_table = oz8806_of_match,
++	},
++	.probe = oz8806_probe,
++	.id_table = oz8806_id,
++};
++module_i2c_driver(oz8806_driver);
++
++MODULE_DESCRIPTION("O2Micro OZ8806 battery monitor (read-only)");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# run mtkclient (github.com/bkerler/mtkclient) from third_party/mtkclient in its own venv.
+# set up once with tools/setup-mtkclient.sh.
+here="$(cd "$(dirname "$0")" && pwd)"
+tp="$here/../third_party"
+exec "$tp/mtkclient-venv/bin/python" "$tp/mtkclient/mtk.py" "$@"

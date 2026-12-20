@@ -1,0 +1,43 @@
+Subject: drm/mediatek: defer bind until mtk-mutex is ready, keep DSI irqs on handoff
+
+mtk_drm_bind could run before mtk-mutex probed (NULL deref in mtk_mutex_get).
+The Q25 bootloader-handoff path wrote DSI_INTEN=0, so every panel command timed out.
+---
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.c
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.c
+@@ -648,6 +648,18 @@
+ 		return -EPROBE_DEFER;
+ 	}
+ 
++	/*
++	 * the mutex platform device exists as soon as its node is populated,
++	 * but its drvdata is only set once mtk-mutex has probed. binding before
++	 * that makes mtk_mutex_get() dereference NULL, so wait for it.
++	 */
++	if (!platform_get_drvdata(pdev)) {
++		dev_info(dev, "disp-mutex %pOF not probed yet, deferring\n",
++			 private->mutex_node);
++		put_device(&pdev->dev);
++		return -EPROBE_DEFER;
++	}
++
+ 	private->mutex_dev = &pdev->dev;
+ 	private->mtk_drm_bound = true;
+ 	private->dev = dev;
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -709,8 +709,13 @@
+ 		if (dsi->driver_data->has_shadow_ctl)
+ 			writel(FORCE_COMMIT | BYPASS_SHADOW,
+ 			       dsi->regs + dsi->driver_data->reg_shadow_dbg_off);
+-		writel(0, dsi->regs + DSI_INTEN);
++		/*
++		 * clear stale status and enable the irqs: panel drivers that
++		 * send commands on prepare need CMD_DONE/VM_DONE to switch
++		 * modes, otherwise every transfer times out.
++		 */
+ 		writel(0, dsi->regs + DSI_INTSTA);
++		mtk_dsi_set_interrupt_enable(dsi);
+ 		/*
+ 		 * Keep the bootloader's running D-PHY, but take over the video
+ 		 * timing. The bootloader sizes its porches for a slower link than

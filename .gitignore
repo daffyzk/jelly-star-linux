@@ -1,0 +1,6 @@
+# build output and third-party checkouts (recreated by the tools/ scripts)
+/build/
+/out/
+/third_party/
+# your phone's backup, firmware and calibration data: never commit
+/private/

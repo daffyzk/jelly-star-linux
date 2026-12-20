@@ -1,0 +1,2 @@
+# root is the userdata partition, formatted for arch
+LABEL=alarm	/	ext4	defaults,noatime	0	1

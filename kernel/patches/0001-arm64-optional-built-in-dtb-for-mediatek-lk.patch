@@ -1,0 +1,77 @@
+Subject: arm64: make the built-in DTB for MediaTek LK phones a Kconfig option
+
+Zinwa's head.S always swapped in the Q25 DTB and wrote a Q25-only LK debug flag.
+Make both Kconfig options, so another board can link its own DTB and keep the flag
+off (on the Jelly Star, 0x48081000 holds the GZ ram console).
+---
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2549,6 +2549,28 @@
+ 
+ endchoice
+ 
++config ARM64_MTK_LK_BUILTIN_DTB
++	bool "Ignore the bootloader DTB and use a built-in one (MediaTek LK phones)"
++	help
++	  Stock MediaTek LK hands the kernel its vendor DTB, which a mainline
++	  kernel cannot use and which cannot be replaced without modifying LK.
++	  With this option the DTB pointer from the bootloader is discarded at
++	  entry and a DTB linked into the kernel image is used instead.
++	  The DTB must be built before vmlinux (make <dtb> first).
++
++config ARM64_MTK_LK_BUILTIN_DTB_PATH
++	string "Built-in DTB path, relative to the build tree"
++	depends on ARM64_MTK_LK_BUILTIN_DTB
++	default "arch/arm64/boot/dts/mediatek/mt8781-zinwa-q25.dtb"
++
++config ARM64_MTK_LK_DBGC_FLAG
++	bool "Set the Zinwa Q25 LK DBGC flag at 0x48081000 on entry"
++	depends on ARM64_MTK_LK_BUILTIN_DTB
++	help
++	  Zinwa Q25 only. Writes a flag into the LK debug-control block at a
++	  fixed physical address before the MMU is on. Other boards may have
++	  unrelated data there; say N unless you know the layout matches.
++
+ config EFI_STUB
+ 	bool
+ 
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -173,8 +173,13 @@
+ 	adr_l	x0, boot_args			// record the contents of
+ 	stp	x21, x1, [x0]			// x0 .. x3 at kernel entry
+ 	stp	x2, x3, [x0, #16]
+-	adr_l	x21, __zinwa_q25_dtb_start	// use built-in Zinwa Q25 Mainline DTB
++#ifdef CONFIG_ARM64_MTK_LK_BUILTIN_DTB
++	adr_l	x21, __mtk_lk_builtin_dtb_start	// ignore the vendor dtb from mediatek lk, use the built-in one
++#endif
+ 
++#ifdef CONFIG_ARM64_MTK_LK_DBGC_FLAG
++	// zinwa q25 only: lk debug-control block at 0x48081000 (magic DBGC).
++	// on other boards this address can be something else (jelly star: gz ramconsole), keep it off there
+ 	movz	x1, #0x4808, lsl #16
+ 	movk	x1, #0x1000			// 0x48081000
+ 	mov	w2, #1
+@@ -182,6 +187,7 @@
+ 	dmb	sy
+ 	dc	civac, x1
+ 	dsb	sy
++#endif
+ 
+ 	cbnz	x19, 0f				// skip cache invalidation if MMU is on
+ 	dmb	sy				// needed before dc ivac with
+@@ -195,9 +201,11 @@
+ 
+ 	.pushsection ".rodata", "a"
+ 	.balign	8
+-SYM_DATA_START(__zinwa_q25_dtb_start)
+-	.incbin	"arch/arm64/boot/dts/mediatek/mt8781-zinwa-q25.dtb"
+-SYM_DATA_END(__zinwa_q25_dtb_start)
++#ifdef CONFIG_ARM64_MTK_LK_BUILTIN_DTB
++SYM_DATA_START(__mtk_lk_builtin_dtb_start)
++	.incbin	CONFIG_ARM64_MTK_LK_BUILTIN_DTB_PATH
++SYM_DATA_END(__mtk_lk_builtin_dtb_start)
++#endif
+ 	.popsection
+ 
+ 	/*

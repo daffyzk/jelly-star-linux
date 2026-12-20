@@ -1,0 +1,67 @@
+# Linux on the Unihertz Jelly Star
+
+Mainline Linux 7.3.3, Arch Linux ARM and [Omamobile](https://github.com/derekross/omamobile)
+(Omarchy for phones) on the **Unihertz Jelly Star**, the 3-inch phone with a MediaTek Helio G99
+(MT6789).
+
+It builds on the [Zinwa Q25 port](https://github.com/wolf109909/zinwa-q25-linux), which brought
+the MT6789 SoC up on mainline. This repository adds the Jelly Star board: its device tree, panel,
+charger, battery gauge, audio, Wi-Fi/Bluetooth setup and power management, plus the scripts to
+build and install everything.
+
+**Status: experimental.** It has been installed on one phone. Follow
+[docs/install.md](docs/install.md), and keep [docs/recovery.md](docs/recovery.md) at hand.
+
+## What works
+
+Checked on the first phone, December 2026.
+
+| Part | Status | Notes |
+| :--- | :--- | :--- |
+| Display (480x854 ST7701S) | Works | DRM, 60 Hz, backlight, blanking |
+| Touchscreen | Works on Goodix GT917S | The first phone has a replacement screen. Stock screens use a Chipsemi CHSC5xxx touch controller, which has no driver yet |
+| GPU (Mali-G57 MC2) | Works | Panfrost, OpenGL ES 3.1, clock scaling 390-1100 MHz |
+| Omamobile / Hyprland | Works | Lock screen in PIN mode; the password mode's keyboard flickers |
+| Wi-Fi | Works | MediaTek CONNSYS driver from the Zinwa port, your phone's own calibration |
+| Bluetooth | Works | Pairing and A2DP audio checked |
+| Speaker, microphone | Works | FourSemi FS1603 amp driven by our own driver; amp DSP tuning not loaded yet |
+| Earpiece | Not tested | |
+| Charging | Works | RT9471, held at 4.20 V on purpose |
+| Battery level | Works | OZ8806 gauge, read-only driver |
+| USB | Device mode | USB network + SSH to the PC. No host mode / OTG yet |
+| Suspend | Partly | s2idle with power key, RTC and Wi-Fi wake; the USB link needs a replug after resume |
+| CPU idle, clock scaling | Works | Including cluster-off states |
+| Double-tap to wake | Works | While not suspended |
+| Hardware video decoding | In progress | [docs/video-decoder.md](docs/video-decoder.md) |
+| Fingerprint (Sunwave SW8233) | No | Research only: the sensor is reachable through the TEE, no matching yet |
+| Mobile data, calls, SMS | Not attempted | The Zinwa port has LTE data on the same SoC |
+| Cameras, GPS, NFC, IR, sensors | No | Sensors sit behind the SCP co-processor |
+
+## Layout
+
+| Path | What |
+| :--- | :--- |
+| `kernel/patches/` | Our kernel changes, applied on top of Linux 7.3.3 and the Zinwa SoC patches |
+| `kernel/vendor-drivers/` | Build fixes for the Zinwa port's vendor Wi-Fi/Bluetooth drivers |
+| `kernel/modules/` | Out-of-tree modules: audio, low-power handshake, video decoder |
+| `kernel/jellystar.config` | Kernel config, on top of the Zinwa base config |
+| `initramfs/` | The initramfs: USB networking, telnet, hand-over to Arch on `userdata` |
+| `rootfs/` | Files added to Arch: services, Wi-Fi/BT helpers, audio UCM, network config |
+| `tools/` | Backup, firmware extraction, build, install and Omamobile setup scripts |
+| `docs/` | Install guide, recovery, hardware research, and the full bring-up log |
+
+## No vendor files here
+
+This repository holds no Unihertz, MediaTek or Google binaries or firmware, and no data from any
+particular phone. The firmware the port needs is copied out of each owner's own backup by
+`tools/extract-firmware.sh`, into `private/`, which git ignores. Please keep it that way in
+contributions: no firmware, no partition dumps, no calibration files, MAC addresses or serial
+numbers, and no decompiled vendor code.
+
+## Credits
+
+- The Zinwa Q25 port (wolf109909 and contributors): MT6789 SoC patches, vendor Wi-Fi/BT, audio
+  and Bluetooth bridge code this port adapts. ellyq's MT6789 mainline work underneath it.
+- Omamobile (derekross/omamobile and contributors) and Omarchy.
+- MediaTek's GPL video driver from Xiaomi's MT6789 kernel source release.
+- [mtkclient](https://github.com/bkerler/mtkclient) (bkerler), for backup and recovery.

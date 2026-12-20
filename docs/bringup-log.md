@@ -1,0 +1,612 @@
+# Bring-up log: Jelly Star on mainline Linux (MT6789)
+
+The working notes from the first port, in order, kept as written (2026-12-17 to 2026-12-19).
+They record what was tried, what failed and why. Paths like `dump/`, `extracted/`, `out/` and
+`ref/` were local folders of that work: backups and vendor files that are not (and must not be)
+published. "The user" is the owner of the first ported phone. For the steps to reproduce the
+port, read docs/install.md instead.
+
+Status 2026-12-18: read-only phase done. Nothing written to the phone. Bootloader still locked.
+
+## 0. Ground truth so far
+- SoC MT6789, 8 GiB LPDDR (2 ranks x 4 GiB, from expdb logs), UFS, A/B with **slot B empty**
+  (lk_b, boot_b, vendor_boot_b, dtbo_b all zeros; firmware only ever wrote slot A).
+- Preloader reports SBC/SLA/DAA all disabled ("Device is unprotected"). mtkclient reads with the
+  stock DA, no exploit needed. Same channel could write, so there is a recovery path if a flash
+  goes wrong (full dump + checksums in `dump/mtk/`).
+- LK framebuffer: `0xffb0c000`, size `0x4f3000` (expdb `mblock-R[12] name:framebuffer`).
+- Board: `docs/research.md`, `docs/stock-dt.md`, panel: `docs/panel-st7701s.md`.
+
+## 1. Kernel base
+Use the Zinwa Q25 tree (`ref/zinwa-q25-linux`): Linux 7.3.3 + `patches/mt6789-soc/0001-0035`.
+- 0001-0022: SoC enablement from ellyq (clk, pinctrl, pwrap, smi, iommu, cmdq, cpufreq,
+  panfrost, i2c, `mt6789.dtsi`). Take as-is.
+- 0024+: mixed. Generic and wanted: 0025-0027 (auxadc, MT6358 accdet, irq bits), 0029, 0030
+  (pinctrl pull table), 0031 (DSI timing on LK handoff), 0034/0035 (musb role switch, tphy).
+  Board-only and not wanted: 0033 (UPM7610 TCPC), Q25 bits of 0024.
+- 0023/0024 put some Q25 board nodes into `mt6789.dtsi` (`synaptics`, `upm6922_chg`,
+  `oca72xxx_pa`, `st21nfc`, `i2c_lcd_bias_mtk`). Before adding a second board, split those out
+  into the Q25 dts so the dtsi stays SoC-only. That is also what an upstream submission needs.
+- Boot quirk to inherit: LK passes the vendor 5.10 DTB; Zinwa's `head.S` change swaps in a DTB
+  linked into the kernel. Keep that mechanism, build it with the Jelly Star DTB instead.
+- Config: start from `cachyos/config-mt6789-mainline-7.3.aarch64`, drop Q25 drivers, add
+  `PANEL_SITRONIX_ST7701`, `REGULATOR_TPS65132`, `CHARGER_RT9471`, `TYPEC_RT1711H`,
+  `LEDS_AW2013`(test), `IR_PWM_TX`, `INPUT_REGULATOR_HAPTIC`.
+
+## 2. Device tree: `mt6789-unihertz-jelly-star.dts`
+`compatible = "unihertz,jelly-star", "mediatek,mt6789";` and `#include "mt6789.dtsi"`.
+Built in stages. Each stage is a boot test, and each later stage builds on a working earlier one.
+
+### Stage A: boots to a shell on screen (no new drivers)
+- `memory@40000000`: `reg = <0 0x40000000 2 0x0>` (8 GiB)
+- `chosen`: bootargs (`clk_ignore_unused pd_ignore_unused`, ramoops), initrd range computed
+  from our boot image, `simple-framebuffer` at `0xffb0c000`, 480x854, stride 480*4, a8r8g8b8.
+  Stride is a guess (480 is 32-aligned, so no padding expected). Wrong stride shows as a skewed image.
+- `reserved-memory`: copy the LK/ATF/TEE/SSPM/MCUPM/SCP/framebuffer regions from the
+  stock `soc.dts` plus the expdb mblock list. Missing one of these is the usual cause of silent hangs.
+- `&ufs`, `&ufsphy`: enabled with MT6366 regulators (copy Q25 wiring, verify supplies
+  against stock `soc.dts`).
+- `&pwrap` + MT6366 (`mediatek,mt6366-regulator`): reuse the Q25 regulator block, cross-check
+  voltages against stock.
+- `&uart0` for debug if we find test pads (none documented for this phone).
+- `&usb2` / `&u2port0` peripheral mode, for USB networking (NCM) as the first remote shell.
+- `&keypad`: mainline `mediatek,mt6779-keypad`, linux,keymap with VOLUMEUP, VOLUMEDOWN and
+  the red key (stock code 0xf9, map to e.g. KEY_PROG1). Plus `mt6358-keys` for power.
+
+### Stage B: real display and touch
+- `&dsi0` + `&mipi_tx0` + display pipeline as in Q25 (ovl0, rdma0, mutex, etc.).
+- Panel node: `compatible = "zhunyi,z30043", "sitronix,st7701";` reset GPIO 85,
+  enable GPIO 151 (and GPIO 45, see panel notes), supplies from LCD bias.
+  Needs a new desc in `panel-sitronix-st7701.c` (notes/02).
+- LCD bias on i2c6@3e: `ti,tps65132` (register-compatible, verify ID / readback on hardware),
+  enp GPIO 12, enn GPIO 13. The overlay also lists GPIO 13 as the RT1711H irq.
+  Resolve via the stock pinmux in `soc.dts` / `overlay.dts` before enabling both.
+- Backlight: find the actual source. Candidates: disp_pwm0 + enable GPIO (stock has
+  `mtkfb_pins_lcm_led_en0/1`), or RT4831 (`rt4831a_drv` is loaded, but no RT4831 node is bound on i2c).
+  Check `mtk_leds` / `lcm_led_en` pins in the overlay.
+- Touch on i2c0@2e: Chipsemi CHSC5xxx (one of 1716/5448/5460/5468/5472/5816, detected at
+  runtime), irq GPIO 9, reset GPIO 152, enable GPIO 158. **No mainline driver.** Port the
+  vendor protocol into a small input driver (`chipsemi,chsc5xxx`), or check whether
+  a 7.x tree has gained one by then.
+
+### Stage C: power and USB-C
+- `&i2c5`: RT9471 charger @53 (mainline, CE# GPIO 150), RT1711H TCPC @4e (mainline
+  `tcpci_rt1711h`, irq GPIO 13) with a `usb-c-connector` + role switch to musb.
+- Fuel gauge: OZ8806 @ i2c6@2f has no mainline driver. Short-term: MT6366 gauge/auxadc
+  voltage-based estimate (the Q25 `q25_mt6358_gauge` approach). Long-term: small
+  power_supply driver for OZ8806, register map from `oz18806.ko`.
+- `simple-battery` node: design capacity from stock (`CHARGE_FULL_DESIGN`), NTC table.
+
+### Stage D: audio, Wi-Fi, extras
+- Audio: MT6366 codec + AFE as on Q25. Speaker amp FourSemi FS16xx (mono, firmware
+  `fs16xx_mono.fsm`) on i2c6@34: no mainline driver. Earpiece/headset first; amp later.
+- Wi-Fi/BT: CONNSYS gen4m out-of-tree port from Q25 (`drivers/mediatek/connectivity`),
+  firmware from `extracted/vendor_fs/firmware` (`soc2_2_*`, `WIFI_RAM_CODE_soc2_2_*`).
+- Notification LED AW2033 @ i2c7@45 (try `leds-aw2013`), flash LM3643 @ i2c6@63,
+  IR blaster via `pwm-ir-tx`, vibrator via `regulator-haptic`.
+- Not planned: cameras, NFC (THN31), fingerprint (Sunwave), SCP sensor hub (accel/gyro/mag).
+
+## 3. Boot and flashing strategy (each step needs explicit approval)
+1. **Unlock bootloader** (`fastboot flashing unlock`): wipes userdata. Your call.
+2. Use **slot B** for all experiments: flash test `boot_b` (and `vendor_boot_b`/`dtbo_b` if needed)
+   and switch with `fastboot set_active b`. Slot A stays stock for recovery.
+   Open question: LK may refuse to boot B if `lk_b`/`vbmeta_b` are empty. Then slot B
+   needs copies of slot A's lk/tee/etc. first (taken from our dump), or we fall back to
+   `fastboot boot` (RAM boot, nothing written) if LK supports it.
+3. Prefer `fastboot boot boot.img` (RAM-only) for every early test if LK allows it.
+4. Root filesystem: on `userdata`, or a USB-NCM/NFS root during bring-up. Do not touch `super`
+   until Linux is solid, so Android stays restorable.
+5. Recovery path: mtkclient with the stock DA can write partitions back from `dump/mtk/parts`.
+
+## 4. Omarchy
+Omarchy 4.5 (Nov 2026) has official aarch64 support targeting laptops and workstations. It is a
+Hyprland config installed over Arch. Route: Arch Linux ARM rootfs (Q25 build scripts) and the
+Omarchy installer. Prerequisites in our port: Panfrost (Stage A/B), touch (Stage B), and an
+on-screen keyboard. Expect missing aarch64 packages and a desktop layout built for a big screen.
+Hyprland on a 480x854 screen is a usability project of its own.
+
+## 5. Next concrete steps (no phone writes needed)
+1. Clone a full kernel tree (7.3.3) and apply the Q25 series, then build the Q25 DTB as a baseline.
+2. Split Q25 board nodes out of `mt6789.dtsi`.
+3. Write `mt6789-unihertz-jelly-star.dts` Stage A + panel node; compile it.
+4. Add the Z30043 desc to `panel-sitronix-st7701.c`.
+5. Diff stock `soc.dts` regulators and reserved-memory against the dtsi.
+6. Resolve GPIO 13 (bias enn vs TCPC irq), GPIO 45, and the backlight source from pinmux.
+7. Then decide with you about unlocking.
+
+## Update 2026-12-18: bootloader unlocked
+- `fastboot flashing unlock` only worked with **Volume Up already held** when the command
+  arrived (log line `Start unlock flow`). Pressing after the prompt timed out at 5.0 s twice.
+- Now: `unlocked: yes`, `secure: no`, `current-slot: a`. Android boots stock after unlock (userdata wiped).
+- LK fastboot: product `g58v89c2k_dfl_tee`, version `g58v89c2k_dfl_tee_093780f_202311290538`,
+  `max-download-size 0x4000000` (64 MiB), `is-userspace: no`, no `oem device-info`.
+- **`fastboot boot` is not supported** (`unknown command`). Every test must be flashed.
+  This makes the slot B strategy (section 3.2) the default. First check whether LK will boot
+  slot B with empty lk_b/vbmeta_b, and if not, fill slot B from slot A copies in `dump/mtk/parts`.
+- Boot images must stay under 64 MiB per fastboot download (or use sparse/split).
+
+## Update 2026-12-18: flashing strategy revised (slot A boot only)
+- Slot B is not a cheap test slot: preloader picks `lk_a`/`lk_b` by active slot, and all slot-B
+  firmware (lk, tee, gz, scp, sspm, mcupm, spmfw, pi_img, dpm, md1img, connsys, vbmeta, dtbo,
+  vendor_boot) is empty. `set_active b` as-is would leave no bootloader, so no fastboot
+  (still recoverable through mtkclient since the device is unprotected, but a bad first move).
+- New default: flash **only `boot_a`** with the Linux boot image. LK, vendor_boot, dtbo and all
+  firmware on slot A stay stock, so LK fastboot keeps working. Undo is
+  `fastboot flash boot_a dump/mtk/parts/boot_a.bin`.
+- Precondition before the first flash: confirm a key combo that reaches LK fastboot (or the
+  MTK boot menu) with the phone powered off, because Linux cannot `adb reboot bootloader`.
+- Kernel side done: `head.S` built-in DTB is now Kconfig-driven (`ARM64_MTK_LK_BUILTIN_DTB*`),
+  the Zinwa-only DBGC write is a separate option and off (0x48081000 is GZ ramconsole here).
+- Stage A artifacts: `kernel/.../mt6789-unihertz-jelly-star.dts`, `kernel/jellystar.config`,
+  `kernel/initramfs.list` + `initramfs/init` (busybox from Alpine busybox-static 1.38.0-r9,
+  hash-verified), `tools/build-kernel.sh` -> `out/boot-jellystar.img`.
+
+## Update 2026-12-18: stage A running, i2c survey prep
+- Stage A booted from `boot_a`: framebuffer console, UFS, USB NCM + telnet at 172.16.42.1, 7.7 GiB RAM seen.
+  That image is kept as `out/boot-jellystar-stageA-telnet.img` (known good).
+- `tools/jsh.py '<cmd>'` runs a command over telnet from the host.
+- No `/dev/i2c-*`: the DTS never enabled the controllers (driver and i2c-dev are built in).
+  Enabled i2c0/3/5/6/7 without child nodes; added `initramfs/i2cprobe` (freestanding, read-only:
+  `scan <bus>` does a one-byte read per address, `dump <bus> <addr> <reg> <n>`).
+- Alpine i2c-tools is in the community repo, not in our main APKINDEX, hence the own tool.
+
+## Later: vendor HALs as reference (decided 2026-12-18, parked)
+Android HALs cannot run on mainline (bionic, vendor 5.10 drivers), but they document the hardware.
+Worth reversing: sensors HAL (SCP sensor hub message format, gives auto-rotate), audio
+configs (mixer paths, FourSemi amp setup), maybe modem RIL (check Zinwa CCCI first).
+Not worth it: camera (ISP/3A), thin HALs (wifi, lights, vibrator, health), TEE-backed ones.
+First step when resumed: unpack `extracted/super/vendor_a.img` locally. Do not redistribute vendor binaries.
+
+## Update 2026-12-18: i2c survey results (image with i2c0/3/5/6/7 enabled, flashed and booted)
+`tools/jsh.py` + `i2cprobe`; `reboot-bootloader` from the telnet shell reaches LK fastboot in ~4 s.
+| Bus-addr | ID read | Part |
+| :--- | :--- | :--- |
+| 5-4e | VID 0x29cf PID 0x1711 | RT1711H confirmed (mainline tcpci_rt1711h) |
+| 5-53 | reg 0x0b = 0x71, devid 0xe | **RT9471D** (mainline rt9471 knows RT9471D_DEVID) |
+| 6-2f | answers | OZ8806 gauge |
+| 6-34 | reg 0x03 = 05 07 | FourSemi amp |
+| 6-63 | reg 0x0c = 0x02 | LM3643 flash |
+| 7-45 | reg 0x00 = 0x09 | AW2033 LED; NOT aw2013 (that driver expects 0x33) |
+| 6-3e | no answer | LCD bias silent with GPIO12 high; LK set it up, panel works; revisit for DSI |
+| 3-28 | no answer | NFC, presumably unpowered (VEN GPIO 57) |
+| 0-14 | "917S" at 0x8140, fw 0x0200 | **touch: Goodix GT917S** on the replacement screen |
+Pins at handoff: GPIO13 is an input with pull-up (TCPC irq, not bias enn: conflict resolved),
+GPIO152 touch reset held LOW by LK (why bus 0 looked empty), GPIO158 in mode 2.
+Touch was found after pulsing GPIO152 with `gpioset` (uploaded to /tmp over telnet).
+Stock touch failed because the stock driver only probes a Chipsemi part at 0x2e.
+GT917S is in mainline goodix.c (gt1x layout); DT node `goodix,gt917s` @14 added.
+Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar-i2c.img`.
+
+## Update 2026-12-18: backlight works, first DSI attempt hung, recovered with mtkclient
+- `disp_pwm0` + `pwm-backlight` (gpio 84 DISP_PWM, enable gpio 153): `/sys/class/backlight/backlight`, 0-2047.
+  Image kept as `out/boot-jellystar-backlight.img` (known good).
+- Live LK display registers (via `peek`): DSI MODE_CTRL 2 (sync-event, non-burst), 1 lane, VSA/VBP/VFP 2/20/18,
+  HBP_WC 68, HFP_WC 36; MIPI-TX pcw 0x6b13b13b posdiv 4 = 696 Mbps -> 29.0 MHz pixel clock, 62.1 Hz.
+- First full DSI image (ovl0/rdma0/mutex/mipi_tx0/dsi0 + panel `zhunyi,z30043` in panel-sitronix-st7701):
+  screen went black and the kernel never reached userspace (no USB). No pstore after forced power-off.
+- **Recovery that works:** volume-up + power did not reach the LK menu (booted the bad kernel again).
+  mtkclient catches the preloader on any power-on: start
+  `./tools/mtk --stock multi "w boot_a <good.img>;reset"`, then hold power 15 s, release, it powers on by itself.
+  Write takes seconds; the reset command errors but the phone boots anyway.
+
+## Update 2026-12-18: lk compressed-kernel limit, display drivers as modules
+- An image with all 396 base-config modules in the initramfs (Image.gz 21.5 MiB) stopped at the
+  Unihertz logo / orange-state screen: lk never started it. Stock Image.gz is 19.5 MiB (46.8 MiB
+  decompressed, more than ours), so the limit looks like ~20 MiB of *compressed* kernel.
+  `build-kernel.sh` now refuses Image.gz >= 20 MiB. Recovery again via mtkclient.
+- Display stack (mmsys/mutex, mediatek-drm, mipi-dsi phy, st7701 panel) is now `=m`, not loaded at
+  boot; `kernel/initramfs-modules.txt` lists what goes into the initramfs (deps resolved from
+  modules.dep). Panel regulators are always-on meanwhile. Console font TER16x32 (`fbcon=font:`).
+- Module compression off (busybox insmod/modprobe cannot read .ko.zst).
+- Correction: the 15.5 MiB image with `MTK_MMSYS=m` also froze on the lk logo, so the size theory is
+  unproven; both failures are explained by MMSYS. The DISP power domain (built-in scpsys) takes
+  `CLK_MM_SMI_*` clocks from mmsys; without them scpsys fails and powers down domains lk's display
+  runs on. MMSYS is built in again (mtk-mutex then probes at boot). 20 MiB check kept as a precaution.
+
+## Update 2026-12-18 evening: boot loop, crash-dump mode, back to stock
+- The `MMSYS=y` + display-modules image still died early; with LK's TOPRGU watchdog armed that became a
+  **watchdog reset**, and the preloader then logged `detect abnormal boot wdt_status:0x6` and jumped to
+  **AEE-LK** (crash-dump mode). AEE-LK shows the same logo + orange-state screen and then resets, so the
+  phone looped every ~55 s **even after the known-good backlight image was written back**.
+  Evidence: `dump/mtk/after/expdb-now.bin` (lk/preloader logs), `boot_a-now.bin` (= backlight image).
+- `misc` A/B metadata was not the cause (identical to the dump; restoring it was a no-op).
+- Way out: write stock `dump/mtk/parts/boot_a.bin` with mtkclient. Android boots to the setup wizard and
+  clears the crash state. adb is off (wipe) and Android touch does not work on this screen, so fastboot
+  still has to go through mtkclient.
+- **State at pause: boot_a = stock Android.** Next: mtkclient-write `out/boot-jellystar-backlight.img`
+  (known good), then debug the display build.
+- Open question: what kills the current display-modules image early. Its diff from the backlight image:
+  display DT nodes (mutex now probes at boot via built-in mmsys, mipi_tx0, dsi0, ovl0, rdma0), the two
+  always-on panel regulators (gpio 45/151), fbcon TER16x32, module compression off. Bisect these
+  one at a time, and read pstore/expdb after a failure instead of guessing.
+- Avoid watchdog resets during bring-up: a hang that ends in a WDT reset can trap the phone in AEE-LK.
+  Consider disabling/feeding the toprgu watchdog early, or `panic=` with a known reboot path.
+- State 2026-12-18 20:26: backlight image (#7) rewritten with mtkclient; Linux boots, telnet works.
+
+## Update 2026-12-18 late: real display driver works (Stage B display done)
+- Evidence, not guesses: `dump/mtk/after/expdb-now.bin` (MediaTek expdb, holds kedump's copy of pstore)
+  had the first DSI image's oops: NULL deref in `mtk_mutex_get` from `mtk_drm_bind`. The DRM master
+  bound before mtk-mutex had probed (drvdata NULL). Its console was 60x53 (8x16 font), so it was the
+  all-built-in image, not the module image.
+- The "MMSYS=y + modules" image was never broken: its loop was the AEE-LK crash state left by the
+  earlier hang. Diffing config/DT extracted from both Images (IKCONFIG + embedded DTB) showed only
+  display nodes, lcm regulators (pins 45/151 are already GPIO out-high), font, module setup.
+- Fix 1 (`mtk_drm_drv.c`): `mtk_drm_bind` returns -EPROBE_DEFER until the mutex device has drvdata.
+- Fix 2 (`mtk_dsi.c`, Q25 handoff path): it wrote DSI_INTEN=0. The ST7701 driver resets the panel and
+  sends its init on prepare, which needs CMD_DONE/VM_DONE irqs, so every command timed out
+  ("Wait DSI IRQ(0x8) Timeout", INTEN=0 while INTSTA had VM_DONE set). Now clears INTSTA and enables
+  the irqs.
+- Tested live by hot-swapping modules over telnet (http.server on the host + busybox wget), then
+  booted: `init` insmods drm_display_helper, drm_mipi_dbi, phy-mtk-mipi-dsi-drv, mediatek-drm,
+  panel-sitronix-st7701 after telnet is up. Result: card DSI-1 connected 480x854, `mediatekdrmfb`,
+  colour bars correct (R, G, B, white, black, border), no DSI timeouts.
+- Known good now: `out/boot-jellystar-display.img` (sha 3e0befe2..., build #23).
+- Before loading risky drivers by hand: `echo V > /dev/watchdog0` (magic close, nowayout=0) so a hang
+  cannot become a WDT reset into AEE-LK.
+- Next: brightness/blank via DRM (backlight is linked to the panel), check refresh rate, then Stage C.
+- Verified on build #23: mode 480x854@62 (29 MHz, 696 Mbps, same as LK); fb blank/unblank works
+  (backlight off, DSI stopped, full re-init on unblank incl. panel reset + init sequence);
+  backlight 2047/600/80 visibly scales. Display stage B is done.
+
+## Update 2026-12-18 night: Stage C started, charger online (build #25)
+- Stock (soc.dts + dtbo overlay): RT9471 @ i2c5 0x53, CE# GPIO 150 (overlay), irq GPIO 4 falling,
+  battery_cv 4.45 V (overlay; base 4.35), ac ichg 2.05 A, input 3.2 A, usb 500 mA, charge 0..50 C,
+  otg 1.2 A.
+- User: battery is old/worn, gauge data may be junk. Decision: keep CV at the chip default 4.20 V
+  (driver resets the chip at probe and never raises CV). Do not raise CV without asking the user.
+- Mainline rt9471 init wrote JEITA=0 (disables the chip's thermistor charge protection). Patched to
+  0xB8 (keep JEITA_EN): live chip had it on and charged normally, so the thermistor is wired.
+- Result: /sys/class/power_supply/rt9471-5-0053: online, Full, CV 4.2 V, ICHG 2.0 A, AICR 500 mA,
+  WDT off, VAC OVP 14 V. BC1.2 detection is off (driver default) so AICR stays at 500 mA.
+- Next: RT1711H TCPC (USB-C, role switch, PD) and the OZ8806 gauge (no mainline driver; reverse
+  oz8806.ko from vendor_boot ramdisk) or the MT6366 PMIC gauge as a fallback.
+- USB-C (build #32, `out/boot-jellystar-typec.img`): RT1711H @ i2c5 0x4e, irq GPIO 13 level-low (dtbo
+  overrides the base GPIO 42). Connector sink + device only (protects the NCM lifeline), sink PDO
+  5 V 2 A as stock, `self-powered` (without it tcpm keeps Rd through its startup port reset, the
+  chip sees no CC change and a cable plugged in at boot is never reported). Driver is a module
+  loaded by init after telnet. Verified: attaches to the PC at boot, SNK_READY, PD probe times out
+  on the PC port (expected), gadget unaffected.
+- Tools: `i2cprobe set <bus> <addr> <reg> <val>` (one-byte write), on-phone safety timer pattern:
+  `nohup sh -c "sleep 60; [ -f /tmp/keep ] || reboot -f" &`, then `touch /tmp/keep` from the host.
+- Not done: charger input current does not follow Type-C Rp / PD yet (rt9471 has no psy consumer
+  hookup); dual-role / host mode (needs musb role switch + rt9471 otg vbus, risky for the lifeline).
+- Battery gauge (build #36, `out/boot-jellystar-gauge.img`): new read-only driver
+  `drivers/power/supply/oz8806_battery.c` (CONFIG_BATTERY_OZ8806=y), reverse engineered from the
+  vendor `oz18806.ko` (afe_read_cell_volt/current/cell_temp + .data config_data/ocv_data/
+  cell_temp_data). Regs: 0x0c ntc, 0x0e vcell (s16>>4 * 2.5 mV), 0x12 current
+  (raw*7810*1000/(rsense_uohm*4) uA, negative = discharging), 0x14 CAR (unused). Space mirrors
+  every 0x20. Vendor config: rsense 10 mohm, 2040 mAh, CV 4.40, EOD 3.40, ntc pull-up 24k to 1.8 V.
+  DT: `simple-battery` with the vendor ocv table (63 points), IR 150 mohm (estimate, worn cell),
+  gauge `power-supplies = <&charger>`; status follows the charger while it is online.
+  Verified: Full 87% 4.228 V -27 mA 30.1 C on USB; charger paused -> Discharging 85% -277 mA.
+  With CV 4.20 V a full charge reads ~86-87% on the stock table; that is honest, not a bug.
+- GPU (build #40, `out/boot-jellystar-gpu.img`): `&gpu` as on Q25 (mali-supply vgpu, MFG_PLL_SEL <-
+  MFGPLL), Panfrost =m loaded by init after telnet (gpu-sched first). Mali-G57 id 0x9093,
+  shader_present 0x5 (2 cores), devfreq 390 MHz .. 1.1 GHz, /dev/dri/renderD128. Rendering not
+  tested yet: needs Mesa, i.e. a real rootfs.
+- Stage C done except USB host mode / role switch (deferred, risky for the NCM lifeline).
+
+## Next: Stage D0, Arch Linux ARM root filesystem (decided 2026-12-18)
+- User decision: format the whole `userdata` (sdc60, 228 GiB, find it by PARTNAME, not by number)
+  as ext4 for Arch. Android returns with `fastboot -w`; super/system stay untouched.
+- Plan: (1) on the PC download ArchLinuxARM-aarch64-latest.tar.gz, verify md5 + gpg sig.
+  (2) from the initramfs: fetch Alpine e2fsprogs (+ libs, musl loader is already in the
+  initramfs) with tools/alpine-fetch.py, push via http.server + wget, mkfs.ext4 userdata, mount,
+  stream the tarball and unpack as root, copy out/modroot/lib/modules, add the usb0 config
+  (systemd-networkd 172.16.42.1 + DHCPServer) and root authorized_keys from ~/.ssh/id_ed25519.pub.
+  (3) init: keep usb gadget + telnet setup, then mount userdata and switch_root to systemd; on any
+  failure stay in the initramfs with telnet.
+
+## Update 2026-12-18 evening: Arch Linux ARM boots from userdata (build #42)
+- userdata (/dev/sdc60, found by PARTNAME) formatted ext4 label `alarm` from the initramfs with
+  Alpine e2fsprogs 1.47.4 (verified apks, run from /tmp with LD_LIBRARY_PATH).
+- ArchLinuxARM-aarch64-latest.tar.gz: md5 OK, gpg good signature from 68B3537F39A313B3E574D06777193F152BDBE6A6.
+  Streamed over http and unpacked with busybox tar as root: ownership verified (shadow 0600 root,
+  /home/alarm 1000). xattrs/file capabilities are lost by busybox tar (fix with setcap if needed).
+- Overlay: /lib/modules/7.3.3-jellystar, systemd-networkd usb0 172.16.42.1/24 + DHCPServer (pool
+  .2 only), root authorized_keys = host id_ed25519.pub, hostname jellystar, fstab LABEL=alarm,
+  jelly-boot-ok.service (clears /.jelly-boot-attempts at multi-user).
+- init: after usb/telnet/drivers, `try_switch` mounts userdata, needs /usr/lib/systemd/systemd,
+  counts attempts in /.jelly-boot-attempts (>= 2 -> stay in initramfs with telnet), waits 5 s
+  (`touch /tmp/stay` over telnet aborts), moves /dev /proc /sys and switch_roots to systemd.
+- Result: SSH up ~22 s after flashing, `systemctl is-system-running` = running, no failed units.
+  Access: `tools/jssh.sh` (root, key auth). Default ALARM passwords root/root, alarm/alarm: change.
+- Internet: no wifi yet. Host runs `ssh -f -N -R 127.0.0.1:1080 root@172.16.42.1`; pacman.conf
+  XferCommand uses curl --socks5-hostname 127.0.0.1:1080. Clock set from the host over ssh.
+- Removed linux-aarch64 (stock arch kernel, never booted). Known good image: out/boot-jellystar-arch.img.
+- `pacman -Syu` done over the socks tunnel (rc=0). Mesa 26.3.2: `eglinfo -p gbm` renderer
+  "Mali-G57 MC2 (Panfrost)", GL 3.1 core / GLES 3.1. glmark2-es2-drm fullscreen 480x854 on the
+  mediatek display: build 2145, phong 1029, refract 104, terrain 49 FPS, score 830. kmscube is
+  not packaged in ALARM (glmark2-es2-drm covers the on-screen test).
+- Next candidates: Wi-Fi (CONNSYS gen4m out of tree, from Q25) for untethered networking; an
+  on-screen keyboard + compositor for local use; USB host mode; audio.
+
+## Update 2026-12-18 19:05: Wi-Fi works (Stage D1)
+- Source: zinwa-q25-linux `drivers/mediatek` (sparse-checkout added `drivers src rootfs firmware`),
+  copied to `kernel/vendor-mediatek`, symlinked as `linux-7.3.3/drivers/misc/mediatek` (the
+  Makefiles use `$(srctree)/drivers/misc/mediatek/...` include paths). Fixes: q25 author's
+  absolute include path rewritten, 5 `()` -> `(void)` prototypes. Build:
+  `make -C linux-7.3.3 ARCH=arm64 LLVM=1 M=$PWD KCFLAGS="-Wno-error -Wno-strict-prototypes" modules`.
+- DT (build #44): btif@1100c000, consys@18002000 (emi-addr 0x7e000000 fixed carve-out),
+  wifi@18000000 (memory-region wifi@bf000000, now `shared-dma-pool`), GPS LNA pins GPIO25/GPIO26
+  (Q25 uses 87 for L5). The genpd consys/mddriver no-power-on special case was already in tree.
+- Firmware: the Jelly Star's own `vendor/firmware` soc2_2_* + WIFI_RAM_CODE_soc2_2_* + WMT_SOC.cfg
+  (differ from the Q25 blobs). Per-device calibration + MAC: `nvdata:/APCFG/APRDEB/{WIFI,BT_Addr}`
+  extracted to `kernel/connsys-fw/` (private, do not publish). On the phone in /lib/firmware.
+- Runtime: modules in `/usr/lib/jelly/connsys` (outside /lib/modules on purpose), loaded by
+  `jelly-connsys.service` -> `/usr/lib/jelly/jelly-connsys.sh` in order btif_drv connadp connfem
+  conn_md_drv ccci_util_lib ccmni ccci_auxadc ccci_md_all wmt_drv wmt_chrdev_wifi
+  wlan_drv_gen4m_6789 (wmt_drv needs ccci_md_all symbols; no modem DT node, nothing probes), then
+  `jelly-wmt-init` (adapted q25-wmt-init, built on the phone with gcc). Source in `rootfs/`.
+- Result: A-die MT6631, ROM patches downloaded, calibration ok, wlan0 MAC from nvram, scan sees
+  2.4 + 5 GHz networks. iwd (DHCP built in, DNS via resolved) enabled. sshd keys-only now.
+- Phone-side internet over the usb tunnel dies on every reboot: restart the host
+  `ssh -f -N -R 127.0.0.1:1080 root@172.16.42.1` after each boot.
+- Reboot to fastboot from arch: `systemctl reboot --reboot-argument=bootloader`.
+
+## Update 2026-12-18 19:35: Omamobile (Omarchy for phones) runs
+- Jelly Star is NOT an omamobile device (they support Pixels + community ports). We install their
+  signed aarch64 repos onto our own Arch: [omamobile] pkgs.omamobile.org/stable, [omarchy]
+  pkgs.omarchy.org/stable, keys checked against pinned fingerprints (omamobile 6C84FE3D..., 20567593...,
+  omarchy 40DFB630...). Ref clone: ref/omamobile (template: tools/r8q-install, firstboot).
+- Packages: hyprland (omamobile build), quickshell, omamobile-shell/-omarchy/-owl-widgets/-apps,
+  sddm, uwsm, omarchy 4.5 + omarchy-settings, plus Omarchy's full base list minus
+  rootfs/packages.omarchy-skip (vi dropped: ex-vi-compat already provides it; --overwrite
+  /usr/share/icons/Yaru/* for two stray icons). ALARM's own mesa 26.3.2 kept for panfrost.
+- Config: tools/jelly-omamobile-setup.sh (repeatable): NM with iwd backend, usb0 unmanaged, iwd
+  networks migrated to NM keyfiles; sleep masked; logind ignores power key; sddm autologin alarm
+  into omarchy.desktop; omamobile-omarchy patches; Omarchy system leaves minus pacman/snapper/
+  network/lockscreen-pam/docker/firewall; lock-pam; /etc/skel copied into alarm's home (NOT
+  omarchy-reinstall-configs: it refreshes limine/plymouth); omarchy-provision-user +
+  omamobile-setup-user; password lock (credential=password); monitors.lua DSI-1 480x854 scale 1.
+- Result: boots to the Omarchy lock screen ("swipe to unlock"), Hyprland 0.57 on DSI-1 480x854@60.
+- Hyprland 0.57 hyprctl dispatch takes lua: `hyprctl dispatch 'hl.dsp.dpms({ action = "enable" })'`.
+- Todo: NM picked wlan1 (gen4m's second sta), pin wlan0; ufw off; touch in session unverified.
+- 2026-12-18 19:40: user unlocked with touch + squeekboard (password `alarm`), reached the
+  Omamobile home screen. Bug: on the password lock, squeekboard flips Visible true/false ~5x/s
+  while the field is EMPTY (internal to squeekboard, input-method activate/deactivate; hyprland
+  shows `activelayout>>hl-virtual-keyboard-squeekboard,error` each cycle); stops after 1 character.
+  Lock QML: /usr/share/omarchy/shell/plugins/lock/LockView.qml (patched by omamobile 0011).
+- 19:55: lock switched to PIN (number pad), set by the user with `passwd alarm`; works by touch.
+  Password-mode lock bugs (left for later / upstream report): after the swipe up, squeekboard
+  toggles Visible ~5x/s on the empty field (opening the pin view by a key press instead gives one
+  clean show); after switching 123->ABC the keyboard never shows. squeekboard is steady in normal
+  windows (foot). Remote lock for tests: `omarchy-system-lock` (needs OMARCHY_PATH), not
+  `loginctl lock-session`; remote typing with wtype works in normal windows. faillock deny=10,
+  reset with `faillock --user alarm --reset`. After an sddm restart use `ls -t` on
+  /run/user/1000/hypr to pick the live Hyprland instance.
+
+## Stage E: audio (started 2026-12-18 20:00)
+- kernel/vendor-jelly-audio/: snd-soc-jelly-audio.ko = q25 AFE + MT6358 codec + ACCDET code (from
+  zinwa q25, GPL-2.0) with the OCA72xxx amp calls stubbed. Built out of tree against build #44,
+  insmod works: card "JellyStarAudio", playback DMA to the MT6366 codec runs without errors.
+  Load it only after `printf V > /dev/watchdog0` until it has proven safe.
+- Earpiece: untestable, the user's earpiece is physically disconnected (test another day).
+  No headphone jack on the Jelly Star as far as known (stock DT still has an accdet node).
+- Accdet needs a DT node (mediatek,mt6358-accdet, stock values: mic-vol 6, mic-mode 1,
+  eint-level-pol 8, io-channels auxadc ch 9); codec Avdd gets a dummy (vaud28 is always-on).
+- Speaker: FourSemi FS16xx smart amp at i2c6@0x34, fed over I2S3 (GPIO50-52 mode 2, stock
+  mediatek,spk-i2s = <3 0>), firmware /vendor/firmware/fs16xx_mono.fsm, stock driver
+  snd-soc-fsm.ko. Mainline has only fs210x.c (FS2104/2105). Next: identify the exact chip, see
+  whether fs210x fits, else write a minimal driver from snd-soc-fsm.ko, plus an I2S3 out path in
+  the AFE.
+- 20:30 SPEAKER WORKS (user heard the tone). FS1603 (id 0x0507) needs, after fs1603_reg_init, the
+  register tables from fs16xx_mono.fsm: common block (count u16 at 0x88, then {bf u16, val u16})
+  and per-scene block (count u16 at 0xba, then {scene u16, bf u16, val u16}); bf = (len-1)<<12 |
+  pos<<8 | reg. Scene 0x1 used. Key: reg 0x04 bit 11 (common) and the scene's c0/a1/a0/8a-8c;
+  without them ANASTAT (0x05) = 0x0003 and the speaker is silent; with them 0x000f.
+  DSP coefficient section (from 0x2ba, count 12 ...) is NOT loaded yet: no EQ/protection tuning.
+
+## Stage F: Bluetooth (2026-12-18) - WORKS
+- bt_drv_connac1x.ko (already built with the connsys stack) gives /dev/stpbt once wmt is up.
+  HCI over it answers directly: reset ok, read version 0x0d/0x230d, read bdaddr ok.
+- rootfs/src/jelly-bt-vhci.c (adapted from q25-bt-vhci.c, GPL-2.0) bridges /dev/stpbt to /dev/vhci
+  as hci0, and programs the factory address with vendor HCI 0xfc1a from /lib/firmware/BT_Addr
+  (private per-device file: never commit). Built on the phone with gcc into /usr/lib/jelly/.
+- rootfs/usr/lib/jelly/jelly-bt.sh + jelly-bt.service (Requires/After jelly-connsys, Before bluetooth).
+- Verified after a reboot: hci0 powered with the factory address, scans see nearby devices.
+- Verified by the user: pairing a Bluetooth speaker and playing music (A2DP through PipeWire). HID not tested yet.
+- Gotcha: `pkill -f <name>` over jssh kills the ssh session itself (its command line matches);
+  use `pkill -x`.
+
+## Fingerprint (investigated 2026-12-18, parked)
+- Sensor: Sunwave (stock sunwave_fp.ko, HAL vendor.sw.swfingerprint@1.0), on spi0 with GPIO8 irq,
+  GPIO110 (0x6e) "sd" line. stock dtbo marks spi0 `tee-only`: the image is read by a trusted app in
+  the secure world (MediaTek GenieZone/Trusty, gz_*.ko), the kernel driver only does reset/irq/power.
+- No libfprint driver for Sunwave sensors, and the Q25 port has no fingerprint support.
+- Paths: (a) drive spi0 from Linux and reverse the sensor protocol from the TA (risk: if DEVAPC locks
+  spi0 to the secure world, a Linux access aborts the SoC; probe one register only, attended), or
+  (b) port the GenieZone/Trusty client to mainline and talk to the stock TA. Both multi-week+.
+- Reverse engineering, round 1 (2026-12-18):
+  - sunwave_fp.ko (extracted/sunwave-dis/all.s): spi_setup 1 MHz, mode 0, 8 bit; chip id read and
+    all sensor I/O go through tee_spi_transfer(), exported by tkcore.ko (TrustKernel TEE), which opens
+    a TEEC session and lets the secure world run the SPI transfer. Linux never drives spi0 on stock.
+  - TrustKernel TAs are in vendor_a.img /app/t6 (dumped to extracted/vendor-ta/, private, never commit).
+    5b9e0e41-2636-11e1-ad9e0002a5d5c51b.ta (851 KB) is Sunwave's: NOT encrypted, holds the sensor
+    drivers for ic 8202/8221/8231/8233/8271 (soft reset, agc image read, touch detect) plus the
+    matching algorithm (algo_*).
+  - Chip id is not in the saved stock log (expdb only has runtime ioctl lines).
+  - Open question: can Linux drive spi0 (1100a000) itself, or does TrustKernel lock it with DEVAPC?
+    Untested: a blocked access may panic, and a panic/watchdog reset can drop the bootloader into the
+    AEE crash-dump loop that needed a stock Android boot to clear.
+- Round 2, SPI0 test (2026-12-18, build #44, kernel/fp-test/): mainline spi-mt65xx + spidev as out-of-tree
+  modules, spi0 enabled at runtime by an of_overlay_fdt_apply() module (no flash). Pins already SPI mode 1
+  (gpio30-33), power gpio108 high from LK, reset gpio109 released by gpioset, sd gpio110 high.
+  RESULT: no crash, but spi0 is firewalled: every register reads 0 even right after writes, 0 irqs,
+  all transfers time out. Control on spi1: registers read back, irqs fire, transfers complete.
+  => Linux cannot drive the fingerprint sensor directly (DEVAPC, set by the TrustKernel TEE).
+- Remaining route: the TEE. tee_spi_transfer opens TA 966d3f7c-04ef-1beb-08b7-57f37a6d87f9 (generic SPI
+  TA, not in /app/t6, so built into the TEE OS itself). tkcore.ko is licensed GPL (TrustKernel TKCore
+  TEEC v1.0, 1.3-k5.14), so its source is owed by Unihertz on request; no public copy found.
+  Plan: port tkcore to 7.3 (or reimplement its SMC protocol from the binary), call the SPI TA for raw
+  transfers, reverse the sensor protocol from the Sunwave TA, then a libfprint driver. Weeks of work.
+- Round 3, TrustKernel client (2026-12-18): kernel/jelly-tk/jelly_tk.c, ~350 lines, talks the old
+  op-tee teesmc abi (linaro optee_linuxdriver at 9a6aeab^) with trustkernel's 0xb2005704 shm register.
+  Shared memory MUST be below 4 GiB (32-bit abi): GFP_DMA32. Calls run on cpu0.
+  RESULT: open session to the spi ta 966d3f7c-... works (session 0x1bf558), invoke cmd 0 works, and the
+  sensor answers the first stock id read: tx a0 5f 00 00 00 00 -> rx 00 53 53 75 6e 57 = "SunW" at
+  bytes 2-5, exactly what sf_probe checks. THE FINGERPRINT SENSOR IS REACHABLE FROM LINUX.
+  The tee sends rpc 0xffff0006 (a1 1, a2 1/0) around every transfer: trustkernel's clock on/off
+  request for spi (tee_clkmgr); answered as unknown, harmless since the module keeps spi0 clocks on.
+  Next: decode sf_probe after "SunW" (0x7d0) for the exact model, then image capture from the TA.
+- Round 4, protocol + chip id (2026-12-18): Sunwave TA decompiled with Ghidra 12.2 (headless, in the
+  scratchpad; functions named from their log strings). 827x family framing:
+  read_cmd [c,~c]+n, read_buffer [60 9f a 00]+n, write_cmd [c,~c,v,crc8], write_reg
+  [50 af r v crc8] then [21 de] returns (crc, 1). crc8 poly 0x31 msb-first init 0.
+  "SunW" = read_cmd(0xa0, 4), the family signature. Types: 0x8233, 0x8271, 0x8273, 0x8281.
+  Reset: write_cmd(0x08) idle, write_cmd(0x8f) soft reset, 2 ms, idle; then buffers read back.
+  CHIP: buffer 0x00-0x03 = 00 00 82 33 -> SUNWAVE SW8233, version (buffer 0x04) 0x09.
+  kernel/jelly-tk exposes /dev/jelly_tk_spi (write = full duplex tx, read = rx); tools/fp/sw8271.py
+  speaks the framing.
+- Double-tap to wake works (omamobile-doubletap on the Goodix touchscreen, verified by the user 2026-12-18).
+
+## Sleep / power (2026-12-18 night, build #46-#48)
+- Firmware: PSCI 1.1, original StateID format, no OSI, no SYSTEM_SUSPEND (mem_sleep = s2idle only).
+- Stock idle states (cpuoff_l/b 0x10001/0x10002, clusteroff_l/b 0x1010101/0x1010102, mcusysoff,
+  system_*) tried in build #46: registered fine, but TF-A refuses nearly every CPU_SUSPEND
+  (cluster-off: 780k rejected vs 1.2k entered in ~1 min), so the idle loop spins on SMCs. Removed
+  again in #48 (block saved in the dts .idle-states-bak). Stock enables them through MediaTek's lpm
+  stack (mtk-lpm.ko, mtk-lpm-plat-v1.ko, mcupm.ko; drivers/misc/mediatek/lpm, GPL): that is the next lead.
+- s2idle works: `rtcwake -m freeze` suspends and resumes; Wi-Fi and BT survive.
+  - wakes: power key (PMIC chain) yes; Wi-Fi traffic yes (wakes within ~1 s); RTC alarm NO during
+    suspend (fires fine while awake; mt6358-irq arms the parent EINT 137 at init).
+  - USB gadget (NCM) does not come back after resume: unplug/replug needed.
+- Reboot to fastboot from Arch: `systemctl reboot --reboot-argument=bootloader` (syscon-reboot-mode).
+- Double-tap to wake works (omamobile-doubletap), but only while not suspended.
+- Correction (later the same night): the RTC alarm DOES wake from s2idle (logged test, radios off:
+  slept 21 s on a 20 s alarm). Earlier "no RTC wake" was Wi-Fi waking it at once plus the USB link
+  dying. tools/sleeptest.sh runs one logged cycle and rebinds the gadget afterwards.
+- USB after resume: the phone's DHCP pool had one address still leased to the PC's old MAC.
+  10-usb0.network now has PoolSize=10 (copy in rootfs/etc/systemd/network/); initramfs/init pins
+  ncm dev_addr/host_addr (02:4a:53:00:00:01/02), active from the next kernel build.
+- Reachable without IPv4: `ping -6 ff02::1%<pc usb iface>` finds the phone's link-local address.
+- App switcher previews: black for the user earlier, fine on a later test (no screencopy errors).
+  One earlier quickshell "Ending recording due to screencopy failure". Watch for it.
+- grim/screencopy waits forever while Hyprland has the monitor dpms-off (expected).
+- CPU idle states WORK (build #52, states restored): TF-A refuses CPU_SUSPEND for the first 40 s
+  after boot (MediaTek cpu_pm CPUPM_READY_MS = 40000 in public TF-A cpcv3_2), which was all the
+  "rejected" count. After 40 s refusals stop (cpu6: 0 new in 30 s) and cpu-off / cluster-off are used.
+  mcusysoff and system_* states are not added (need MCDI/SPM handshake, public TF-A mt8186 mcdi).
+
+## Fingerprint: first ridge images (2026-12-19)
+- Resumed at the user's request: goal is an open-source libfprint driver for their own phone.
+- Frame read works through the 12-byte spi ta in 9-byte chunks ([09 f6 00] + 9), 4160 bytes in
+  ~0.15 s; the chip's crc (cmd 0x20) matches.
+- Frame data is scrambled: chained xor over 4-byte groups, key 89 64 b1 e2 (setting 0x8231 for
+  chip 0x8233), key restarts every 128 bytes. tools/fp/sw8233_decode.py.
+- Decoded pixels: 52x40, 16-bit little endian, 10-bit range. In the current image mode each pixel
+  is 0 or 1023: a threshold set by reg 0x84 (window ~0x1a-0x2a; 0x83 is a coarser offset).
+- With a finger on the sensor, 0x84=0x26 gives clear ridge patterns.
+- Next: gray levels (stack frames over several 0x84 thresholds, or find the real adc mode),
+  finger detect, then a libfprint image driver.
+- Grayscale (2026-12-19): tools/fp/sw8233_gray.py stacks binary scans over a 0x84 range;
+  tools/fp/sw8233_touch.py waits for a finger (binary fraction at 0x26 rises above empty+0.25),
+  binary-searches the 50% threshold (lands 0x2a-0x2f with a finger), sweeps it +-7 (15 scans,
+  ~5 s per image). 8/8 touches captured; ridges clear in about half.
+- Next: remove row/column fixed pattern, denoise, cut capture time (~0.2 s per scan, 463 spi ta
+  calls per frame), then matching in jelly-fpd behind Omamobile's omamobile_udfps bridge.
+- SPI TA length limit is enforced by the TA itself: >12 bytes returns 0xffff0006 (bad parameters,
+  origin TA) in both fifo (com_mod 0) and dma (com_mod 1) mode. jelly_tk now accepts up to 8192
+  and switches com_mod by length (param spi_dma_from), but 12 is the real cap. A frame is ~0.15 s
+  in 9-byte reads, so a single-scan gray mode would be fast enough; the 15-scan stacking is not.
+- Gray-mode hunt (2026-12-19): no single-scan gray mode found. Image mode is 1 bit per pixel per
+  scan: 0x84/0x83 move the comparator level, 0x11/0x16 gain fields do nothing visible, 0xe0
+  (scan times / integration) shifts the level, 0xea no effect. Stock row calibration starts from
+  06=1 11=00 84=a0 83=80 16=00 (const at ta 0x2b820c + globals) and writes per-row 5-bit offsets
+  as (row, value) pairs through the alternate bank (batch header 52 ad); with that start point
+  this unit reads all 0. Stock capture loops over several scans and has an "auto_agc_scan ...
+  historgam" routine, so multi-scan stacking is probably the vendor's method too.
+- Plan: keep stacking, make it fast (reuse the last window instead of a binary search, fewer
+  scans), add row-offset calibration for the grid lines, then matching.
+- Fingerprint PARKED again (2026-12-19, user's call). State at the stop:
+  - Working: raw frames through the 12-byte SPI TA, descramble, 1-bit-per-scan images, grayscale by
+    stacking threshold scans (tools/fp/sw8233_gray.py, sw8233_touch.py), ridges visible in ~half the
+    touches. ~5 s per image; plan was window reuse + fewer scans, row calibration, then matching in
+    a jelly-fpd helper behind Omamobile's omamobile_udfps bridge (fprintd + omarchy setup script).
+  - The vendor trusted-app route (enroll/match in the secure world) was considered again; no new
+    progress there.
+
+## GPU check (2026-12-19)
+- Hyprland (aquamarine) and quickshell render on panfrost (renderD128), GLES 3.0 context (3.2
+  refused, falls back cleanly). glmark2-es2-wayland short run: score 1589.
+- devfreq simple_ondemand 390 MHz - 1.1 GHz, reaches 1.1 GHz under load within 1 s, back to 390
+  at idle. OPP voltage 675 mV @390M .. 900 mV @1.1G on vgpu, coupled with vsram_gpu.
+- Runtime PM: suspended ~97% of the time, autosuspend 50 ms.
+- Omamobile already disables blur and shadows; damage tracking full; DSI-1 480x854@60, scale 1.
+- Remaining accel gaps: no hardware video decode (MediaTek vcodec not brought up), direct
+  scanout off (render:direct_scanout 0).
+
+## Video decode survey (2026-12-19)
+- Stock: vdec@16000000 "mediatek,mt6789-vcodec-dec" (irq spi 0x1ca, larb, 12 iommu ports, vdecsys
+  clocks), venc@17000000. vcp-support = 0: no video co-processor. Firmware role is the Android
+  userspace daemon vpud (/vendor/bin/vpud -> v3avpud.mt6789), 32-bit ARM bionic, talking to the
+  vendor kernel module mtk-vcu (/dev/vpud) + mtk-vcodec-dec-v1 (V4L2 stateful m2m) + cmdq/gce.
+- Register programming lives in 32-bit ARM libs in vendor /lib: libvcodecdrv.so (1 MB),
+  libh264dec_sa.ca7.so (417 KB), libvp9dec_sa.ca7.so (350 KB), libvpud_vcodec.so.
+  Extracted to extracted/vendor-img/ (private, never commit).
+- Mainline mtk-vcodec has no vpud/VCU path (only VPU mt8173, SCP mt8183/86/92/95).
+- Source found (2026-12-19): MediaTek's GPL vendor video driver for MT6789 is in Xiaomi's kernel
+  release for the Redmi Note 13 Pro 4G (emerald, Helio G99 Ultra = MT6789), branch emerald_r-u-oss
+  of github.com/MiCode/Xiaomi_Kernel_OpenSource (Linux 5.10.209). Sparse checkout in
+  ref/xiaomi-emerald: drivers/media/platform/mtk-vcu (mtk_vcu.c 3445 lines, /dev/vpud) and
+  drivers/media/platform/mtk-vcodec (+ v1/ platform code, matches stock mtk-vcodec-dec-v1.ko).
+- Mainline 7.3 already has: clk-mt6789-vdec/venc, vdec power domain (spm), mt6789 GCE mailbox, smi.
+  Missing: mt6789 in mtk_iommu (M4U). Plan: run vdec with larb ports in bypass + CMA buffers,
+  like the display path.
+- Plan (option 1, user chose "weeks"):
+  1. vdec device tree node + clocks/power/larb, hardware alive (read VDEC_SYS regs).
+  2. port mtk-vcu + mtk-vcodec decoder (v1) as out-of-tree modules for 7.3.
+  3. run stock 32-bit vpud + libs in a minimal Android (bionic) root on the phone (CONFIG_COMPAT=y).
+  4. test with v4l2 m2m decode (H.264 first), then GStreamer v4l2 decoder / Chromium.
+- Step 1 done (build #56): pd_vdec + larb4 enabled in the board dts, test node jelly,vdec-probe
+  + kernel/jelly-vdec/jelly_vdec_probe.c (load by hand). Domain powers on, vdec_sel 546 MHz,
+  VDEC_SYS reads 00000111 00000111 00000001 ... (clock-gate state), VDEC_BASE/VLD zero (reset),
+  MISC +008.. ffffffff (irq masks). No bus hang. larb4 driver fails (needs smi_common_disp, which
+  is disabled on this board); its clock is enabled directly for now.
+- ABI check vs the phone's own stock modules (2026-12-19): message ids 0xA000-0xA008, 0xC009,
+  0xD000-0xD008 identical; INIT 24 bytes, START 28 bytes identical; /dev/vpud ioctls identical
+  (share_obj 88, mem_obj 32, gce_cmdq_obj 32, gce_obj 16, map_obj 16, disp_iova_obj 4). Xiaomi's
+  emerald source is the same generation as Unihertz's build: the stock vpud should work with it.
+- Port started (2026-12-19): kernel/jelly-vcodec/ = copy of xiaomi mtk-vcu + mtk-vcodec +
+  include/linux/mtk_vcu_controls.h, own Makefile (decoder only: jelly-vcu.ko, jelly-vcodec-dec.ko,
+  vcu path, v1 platform code), compat/ for mediatek-only headers. First pass missing: aee.h
+  (aee_kernel_warning_api -> pr_warn), mtk_heap.h (dmabuf_to_secure_handle -> stub, no svp),
+  linux/soc/mediatek/mtk-cmdq-ext.h. GCE ops used by vpud packets (VCU_GCE_SET_CMD_FLUSH):
+  write(mask, pa), read_addr -> spr, poll_addr, poll_timeout, wfe(event), mem_move, set_event;
+  all have mainline equivalents in mtk-cmdq-helper (write_mask_pa, read_s, poll_addr, wfe,
+  mem_move, set_event, assign). cmdq_pkt_create/destroy and flush_threaded need wrappers
+  (mainline: caller-allocated pkt, mbox_send_message + rx callback). Secure (cmdq_sec_*) paths
+  and the encoder are dropped.
+- MILESTONE (2026-12-19, build #58): vendor vcodec port loads and talks to the stock daemon.
+  - kernel/jelly-vcodec: jelly-vcu.ko (vcu + mem + util + compat/jvc_cmdq.c gce shim) and
+    jelly-vcodec-dec.ko. load by hand: insmod /usr/lib/jelly/jelly-vcu.ko, jelly-vcodec-dec.ko.
+  - /dev/vcu + /dev/video0 "mtk-vcodec-dec" (V4L2 m2m mplane, stateful).
+  - Android root (private, never commit): tools/vcodec/build-android-root.py extracted
+    extracted/android-root /bin/mt6789/v3avpud.mt6789 /bin/vpud lib:<dlopen libs>; copied to
+    /opt/android-vpud on the phone (bind dev/proc/sys). The daemon MUST run as comm "v3avpud"
+    (kernel matches current->comm): symlink vendor/bin/v3avpud -> v3avpud.mt6789, then
+    LD_LIBRARY_PATH=/vendor/lib/mt6789:/vendor/lib:/vendor/lib/vndk:/system/lib chroot R /vendor/bin/v3avpud -f
+  - Query-cap round trip works: OUTPUT formats H264 H265 HEIF MPG2 MPG4 H263 VP80 VP90 WVC1;
+    CAPTURE formats are MediaTek block/tile formats (MM21, MT21...), so a detiler (or the MDP)
+    is needed for display.
+  - Fixes needed so far: 1028-byte log ioctl alias, compat ioctl without compat_alloc_user_space,
+    fh_to_ctx(file_to_v4l2_fh(file)), platform_get_irq, CONFIG_MTK_IOMMU paths off.
+  - Next: decode a real H.264 clip (v4l2-ctl or GStreamer v4l2h264dec), check GCE packets run.
+- Progress after the milestone (2026-12-19, modules only, kernel still #58):
+  - GStreamer `v4l2h264dec` (and VP8/VP9/MPEG-2/MPEG-4/H.263) registers and negotiates.
+  - Fixes: daemon runs as comm `v3avpud` (symlink); Unihertz-only ioctls VCU_SET_MMAP_TYPE
+    (0x4010760d, 16-byte map_obj) and the 1028-byte log ioctls (NR 11 get, NR 12 set); mmap of
+    map type 1 (mm, writecombine) and 2 (cacheable) by plain physical address (no IOMMU, the
+    32-bit daemon cannot pass the 0x20/0x40xxxxxxxx offset tags); default bitstream sizeimage
+    when userspace passes 0; stepwise frame sizes with step 1; MM21 as the default capture format;
+    `reserved == 0` treated as "no general buffer"; plain (non-dmabuf) MMAP buffers mapped directly.
+  - Biggest fix: Unihertz's (Android GKI) build has VIDEO_MAX_FRAME = 64, so the shared VSI rings
+    hold 64 entries, not 32: DEC_MAX_FB_NUM/DEC_MAX_BS_NUM = 64. Every later field was 0xD00 off
+    before. Offsets now match the stock module (sizeof 0x35b8).
+  - The daemon logs through Android's logd socket: tools/vcodec/logdw.py stands in for it
+    (binds /dev/socket/logdw and prints the messages).
+  - Blocker: the daemon's working-buffer allocation fails ("VCU VCODEC_ALLOC fail",
+    Vdec_Drv_H264_open -83): no CMA. kernel/jellystar.config now asks for CONFIG_CMA, DMA_CMA and
+    a 256 MB pool; that kernel was not built or tested yet.
+  - Still open: first decoded frame, the daemon's 720p cap ("eFuse dev open fail"), MM21
+    detiling for display, autostart, encoder.

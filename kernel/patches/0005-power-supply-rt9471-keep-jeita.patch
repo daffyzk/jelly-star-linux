@@ -1,0 +1,19 @@
+Subject: power: supply: rt9471: keep the chip's JEITA thermal protection on
+
+Mainline init wrote JEITA=0. Write 0xB8 so the thermistor protection stays on.
+---
+--- a/drivers/power/supply/rt9471.c
++++ b/drivers/power/supply/rt9471.c
+@@ -802,7 +802,11 @@
+ 	REG_SEQ0(RT9471_REG_FUNC, 0x01), /* BATFET_DIS_DLY = 0 */
+ 	REG_SEQ0(RT9471_REG_IBUS, 0x0A), /* AUTO_AICR = 0 */
+ 	REG_SEQ0(RT9471_REG_VBUS, 0xC6), /* VAC_OVP = 14V */
+-	REG_SEQ0(RT9471_REG_JEITA, 0x38), /* JEITA = 0 */
++	/*
++	 * keep JEITA_EN (bit 7) as the chip resets it: it lowers or stops
++	 * charging when the battery thermistor reads too hot or too cold.
++	 */
++	REG_SEQ0(RT9471_REG_JEITA, 0xB8), /* JEITA = 1 */
+ 	REG_SEQ0(RT9471_REG_DPDMDET, 0x31), /* BC12_EN = 0, DCP_DP_OPT = 1 */
+ };
+ 

@@ -1,0 +1,8 @@
+# modules copied into the initramfs (dependencies from modules.dep are added).
+# only what bring-up needs goes in, not all modules of the base config. (an lk size cap of
+# ~20 MiB compressed was suspected once but never proven; that failure was MTK_MMSYS=m.)
+mediatek-drm
+panel-sitronix-st7701
+phy-mtk-mipi-dsi-drv
+tcpci_rt1711h
+panfrost

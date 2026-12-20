@@ -1,0 +1,14 @@
+# usb ncm gadget link to the host pc, same addressing as the stage a initramfs
+[Match]
+Name=usb0
+
+[Network]
+Address=172.16.42.1/24
+DHCPServer=yes
+
+[DHCPServer]
+# hand out 172.16.42.2 and up: the pc side mac can change when the gadget is rebound
+PoolOffset=2
+PoolSize=10
+EmitDNS=no
+EmitRouter=no

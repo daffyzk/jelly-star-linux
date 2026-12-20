@@ -1,0 +1,134 @@
+#!/bin/busybox sh
+# stage A init for the jelly star: no storage writes, no rootfs switch.
+# brings up usb ncm networking with a dhcp server and telnet, then idles.
+# host side: the phone shows up as a usb network adapter, gets 172.16.42.2 via dhcp,
+# then `telnet 172.16.42.1` gives a root shell.
+# telnetd/udhcpd come from alpine busybox-extras (dynamic, musl loader in /lib).
+
+/bin/busybox mkdir -p /bin /sbin /usr/bin /usr/sbin /proc /sys /dev /tmp /run /etc
+/bin/busybox --install -s
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t configfs configfs /sys/kernel/config
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+
+log() {
+	echo "[init] $*"
+	echo "[init] $*" > /dev/tty0 2>/dev/null
+	echo "[init] $*" > /dev/kmsg 2>/dev/null
+}
+
+log "jelly star stage A initramfs, kernel $(uname -r)"
+
+# usb ncm gadget
+g=/sys/kernel/config/usb_gadget/js
+mkdir -p $g
+echo 0x1d6b > $g/idVendor	# linux foundation
+echo 0x0104 > $g/idProduct	# multifunction composite gadget
+mkdir -p $g/strings/0x409
+echo "JellyStar" > $g/strings/0x409/serialnumber
+echo "Unihertz" > $g/strings/0x409/manufacturer
+echo "Jelly Star (mainline)" > $g/strings/0x409/product
+mkdir -p $g/functions/ncm.usb0
+# fixed locally administered macs, so the pc keeps one dhcp lease across rebinds and boots
+echo 02:4a:53:00:00:01 > $g/functions/ncm.usb0/dev_addr
+echo 02:4a:53:00:00:02 > $g/functions/ncm.usb0/host_addr
+mkdir -p $g/configs/c.1/strings/0x409
+echo "ncm" > $g/configs/c.1/strings/0x409/configuration
+ln -s $g/functions/ncm.usb0 $g/configs/c.1/
+
+udc=""
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	udc=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+	[ -n "$udc" ] && break
+	sleep 1
+done
+if [ -n "$udc" ]; then
+	echo "$udc" > $g/UDC
+	log "usb gadget bound to $udc"
+else
+	log "no usb device controller found, check musb / u2phy in dmesg"
+fi
+
+sleep 2
+ifconfig usb0 172.16.42.1 netmask 255.255.255.0 up && log "usb0 up at 172.16.42.1"
+
+cat > /etc/udhcpd.conf <<EOF
+start 172.16.42.2
+end 172.16.42.2
+interface usb0
+max_leases 1
+option subnet 255.255.255.0
+option lease 86400
+EOF
+touch /tmp/udhcpd.leases
+sed -i 's|^interface|lease_file /tmp/udhcpd.leases\ninterface|' /etc/udhcpd.conf
+if busybox-extras udhcpd /etc/udhcpd.conf; then log "dhcp server on usb0"; else log "udhcpd failed"; fi
+
+if busybox-extras telnetd -l /bin/sh -p 23; then log "telnet on 172.16.42.1:23"; else log "telnetd failed"; fi
+
+# display: the real mediatek drm + st7701 panel driver, built as modules and loaded
+# only after telnet is up, so a problem here never costs the shell
+M=/lib/modules/$(uname -r)/kernel/drivers
+for m in gpu/drm/display/drm_display_helper gpu/drm/drm_mipi_dbi phy/mediatek/phy-mtk-mipi-dsi-drv \
+	gpu/drm/mediatek/mediatek-drm gpu/drm/panel/panel-sitronix-st7701; do
+	insmod $M/$m.ko || log "insmod $m failed"
+done
+sleep 1
+[ -e /sys/class/graphics/fb0 ] && log "display: $(cat /sys/class/graphics/fb0/name)"
+
+# gpu: panfrost needs the drm scheduler first (busybox insmod has no dependency handling)
+insmod $M/gpu/drm/scheduler/gpu-sched.ko && insmod $M/gpu/drm/panfrost/panfrost.ko || log "panfrost failed"
+
+# usb-c port controller (sink/device only for now), also after telnet
+insmod $M/usb/typec/tcpm/tcpci_rt1711h.ko || log "insmod tcpci_rt1711h failed"
+
+# stage d: hand over to arch linux on the userdata partition. falls back to this
+# shell (telnet keeps running) if anything is off, and after two arch boots that
+# never reached multi-user (arch clears /.jelly-boot-attempts when it gets there).
+try_switch() {
+	ud=""
+	for d in /sys/class/block/sd*; do
+		grep -q "^PARTNAME=userdata$" $d/uevent 2>/dev/null && ud=/dev/$(basename $d)
+	done
+	[ -n "$ud" ] || { log "no userdata partition"; return 1; }
+	mkdir -p /newroot
+	mount -t ext4 -o noatime $ud /newroot || { log "cannot mount $ud"; return 1; }
+	if [ ! -x /newroot/usr/lib/systemd/systemd ]; then
+		log "no systemd on $ud, staying here"
+		umount /newroot
+		return 1
+	fi
+	n=$(cat /newroot/.jelly-boot-attempts 2>/dev/null || echo 0)
+	if [ "$n" -ge 2 ]; then
+		log "arch failed $n times, staying here (rm /newroot/.jelly-boot-attempts to retry)"
+		return 1
+	fi
+	log "switching to arch in 5 s (touch /tmp/stay over telnet to stop)"
+	sleep 5
+	if [ -e /tmp/stay ]; then
+		log "staying in the initramfs"
+		return 1
+	fi
+	echo $((n + 1)) > /newroot/.jelly-boot-attempts
+	sync
+	killall busybox-extras 2>/dev/null
+	umount -l /tmp 2>/dev/null
+	mount --move /dev /newroot/dev
+	mount --move /proc /newroot/proc
+	mount --move /sys /newroot/sys
+	exec switch_root /newroot /usr/lib/systemd/systemd
+}
+try_switch
+
+log "ready. dmesg warnings follow:"
+dmesg | grep -iE "error|fail|warn" | tail -n 15 > /dev/tty0 2>/dev/null
+
+while true; do
+	sleep 3600
+done

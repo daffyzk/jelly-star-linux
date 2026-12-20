@@ -1,0 +1,10 @@
+[Unit]
+Description=Mark this Arch boot as good for the Jelly Star initramfs fallback
+After=multi-user.target network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/jelly-boot-ok
+
+[Install]
+WantedBy=multi-user.target

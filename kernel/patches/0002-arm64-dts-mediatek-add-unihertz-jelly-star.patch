@@ -1,0 +1,1186 @@
+Subject: arm64: dts: mediatek: add the Unihertz Jelly Star
+
+Board devicetree for the Unihertz Jelly Star (MT6789): display, touch, charger,
+gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder.
+Also labels the VDEC power domain in mt6789.dtsi.
+---
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -3,6 +3,7 @@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6789-motorola-vicky.dtb
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6789-unihertz-jelly-star.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
+ dtb-$(CONFIG_ARCH_MEDIATEK) += mt6797-evb.dtb
+--- a/arch/arm64/boot/dts/mediatek/mt6789.dtsi
++++ b/arch/arm64/boot/dts/mediatek/mt6789.dtsi
+@@ -606,7 +606,7 @@
+ 						status = "disabled";
+ 					};
+ 
+-					power-domain@MT6789_POWER_DOMAIN_VDEC {
++					pd_vdec: power-domain@MT6789_POWER_DOMAIN_VDEC {
+ 						reg = <MT6789_POWER_DOMAIN_VDEC>;
+ 						clocks = <&topckgen CLK_TOP_VDEC_SEL>,
+ 						         <&vdecsys CLK_VDE2_VDEC_CKEN>,
+--- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
+@@ -0,0 +1,1156 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Unihertz Jelly Star (MT6789 / Helio G99), stage A bring-up.
++ *
++ * Goal of this stage: boot to an initramfs shell on the LK framebuffer with
++ * USB networking. No display driver, no GPU, no touch, no charger yet.
++ * Hardware notes: jellystar-linux/notes/01-stock-dt.md
++ * Reserved memory: LK mblock list from expdb (notes/lk-mblock-reserved.txt).
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/usb/pd.h>
++#include <dt-bindings/regulator/mediatek,mt6397-regulator.h>
++#include <dt-bindings/pinctrl/mediatek,mt6789-pinfunc.h>
++#include "mt6789.dtsi"
++
++/ {
++	model = "Unihertz Jelly Star";
++	chassis-type = "handset";
++	compatible = "unihertz,jelly-star", "mediatek,mt6789";
++
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	/*
++	 * panel power switches, raised by the vendor driver in this order before
++	 * reset: gpio 45, then gpio 151 (overlay pm-enable-gpios). both are high
++	 * at handoff. which rail each one switches is not documented.
++	 */
++	lcm_vio: regulator-lcm-vio {
++		compatible = "regulator-fixed";
++		regulator-name = "lcm-vio";
++		gpio = <&pio 45 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-boot-on;
++		/* bring-up: keep on while the panel driver is a module loaded by hand */
++		regulator-always-on;
++	};
++
++	lcm_vci: regulator-lcm-vci {
++		compatible = "regulator-fixed";
++		regulator-name = "lcm-vci";
++		gpio = <&pio 151 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		regulator-boot-on;
++		regulator-always-on;
++		vin-supply = <&lcm_vio>;
++	};
++
++	/*
++	 * 2040 mAh cell (vendor gauge config). ocv table from the vendor
++	 * oz18806.ko. internal resistance is an estimate for a worn cell.
++	 */
++	battery: battery {
++		compatible = "simple-battery";
++		device-chemistry = "lithium-ion";
++		charge-full-design-microamp-hours = <2040000>;
++		voltage-min-design-microvolt = <3400000>;
++		voltage-max-design-microvolt = <4400000>;
++		factory-internal-resistance-micro-ohms = <150000>;
++		ocv-capacity-celsius = <25>;
++		ocv-capacity-table-0 = <
++			4393000 100  4367000 98  4348000 97  4330000 95
++			4312000 94  4294000 92  4276000 91  4258000 89
++			4240000 88  4222000 86  4204000 84  4186000 83
++			4169000 81  4152000 80  4134000 78  4117000 77
++			4100000 75  4083000 73  4067000 72  4058000 70
++			4040000 69  4014000 67  3994000 66  3982000 64
++			3973000 62  3961000 61  3945000 59  3927000 58
++			3909000 56  3895000 55  3882000 53  3871000 52
++			3861000 50  3853000 48  3844000 47  3837000 45
++			3829000 44  3822000 42  3816000 41  3810000 39
++			3804000 38  3798000 36  3793000 34  3787000 33
++			3782000 31  3777000 30  3772000 28  3766000 27
++			3760000 25  3754000 23  3748000 22  3742000 20
++			3737000 19  3729000 17  3720000 16  3710000 14
++			3697000 12  3689000 11  3688000 8  3673000 5
++			3610000 3  3515000 2  3101000 0
++		>;
++	};
++
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&disp_pwm0 0 39385>;
++		enable-gpios = <&pio 153 GPIO_ACTIVE_HIGH>;
++		brightness-levels = <0 2047>;
++		num-interpolated-steps = <2047>;
++		default-brightness-level = <1600>;
++	};
++
++	chosen: chosen {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		stdout-path = "serial0:921600n1";
++		/*
++		 * panic=0: stay on the panic screen instead of rebooting into the
++		 * same slot again. ramoops sits in LK's "pstore" region.
++		 */
++		bootargs = "fbcon=font:TER16x32 console=tty0 console=ttyS0,921600n1 loglevel=7 panic=0 clk_ignore_unused pd_ignore_unused ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.record_size=0x1000 ramoops.console_size=0x40000 ramoops.ftrace_size=0 ramoops.pmsg_size=0 arm64.nomte";
++
++		/*
++		 * LK framebuffer, 480x854 a8r8g8b8. Stride is assumed unpadded
++		 * (480 is already 32-pixel aligned). A skewed picture on first
++		 * boot means the stride is wrong.
++		 */
++		framebuffer@ffb0c000 {
++			compatible = "simple-framebuffer";
++			memory-region = <&fb_mem>;
++			reg = <0 0xffb0c000 0 (480 * 854 * 4)>;
++			width = <480>;
++			height = <854>;
++			stride = <(480 * 4)>;
++			format = "a8r8g8b8";
++		};
++	};
++
++	/* 2 ranks x 4 GiB (expdb: "DRAM rank0/rank1 size 0x100000000") */
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0 0x40000000 2 0x00000000>;
++	};
++
++	/* everything LK reserved on this unit (mblock-R[0..31]), all no-map */
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		dramc_rk0_mem: dramc-rk0@13ffff000 { reg = <0x1 0x3ffff000 0 0x1000>; no-map; };
++		dramc_rk1_mem: dramc-rk1@23ffff000 { reg = <0x2 0x3ffff000 0 0x1000>; no-map; };
++		mbist_mem: emi-mbist@7ffff000 { reg = <0 0x7ffff000 0 0x1000>; no-map; };
++		gz_mem: gz@7f800000 { reg = <0 0x7f800000 0 0x600000>; no-map; };
++		unmap2_mem: unmap2@7f400000 { reg = <0 0x7f400000 0 0x400000>; no-map; };
++		gz_log_mem: gz-log@7f200000 { reg = <0 0x7f200000 0 0x41000>; no-map; };
++		log_store_mem: log-store@7ffbf000 { reg = <0 0x7ffbf000 0 0x40000>; no-map; };
++		atf_log_mem: atf-log@bfe00000 { reg = <0 0xbfe00000 0 0x200000>; no-map; };
++		aee_kinfo_mem: aee-debug-kinfo@48080000 { reg = <0 0x48080000 0 0x10000>; no-map; };
++		pstore_mem: pstore@48090000 { reg = <0 0x48090000 0 0xe0000>; no-map; };
++		minirdump_mem: minirdump@48170000 { reg = <0 0x48170000 0 0x10000>; no-map; };
++		aee_lk_mem: aee-lk@50700000 { reg = <0 0x50700000 0 0x800000>; no-map; };
++		fb_mem: framebuffer@ffb0c000 { reg = <0 0xffb0c000 0 0x4f3000>; no-map; };
++		bl31_mem: bl31@48200000 { reg = <0 0x48200000 0 0x200000>; no-map; };
++		sspm_mem: sspm@9fe70000 { reg = <0 0x9fe70000 0 0x180000>; no-map; };
++		mcupm_mem: mcupm@7feb0000 { reg = <0 0x7feb0000 0 0x100000>; no-map; };
++		tee_sec_mem: tee-secmem@7ea00000 { reg = <0 0x7ea00000 0 0x800000>; no-map; };
++		tee_mem: tee@70000000 { reg = <0 0x70000000 0 0x2000000>; no-map; };
++		crypto_mem: crypto-hw@48401000 { reg = <0 0x48401000 0 0x1000>; no-map; };
++		dfdmcu_mem: dfdmcu-dump@ff000000 { reg = <0 0xff000000 0 0x100000>; no-map; };
++		scp_res_mem: scp@bf800000 { reg = <0 0xbf800000 0 0x600000>; no-map; };
++		scp_mem: scp-share@8f000000 { reg = <0 0x8f000000 0 0x7a0000>; no-map; };
++		ccci_mem: ccci-tag@bf7f0000 { reg = <0 0xbf7f0000 0 0x10000>; no-map; };
++		md_mem: md@de000000 { reg = <0 0xde000000 0 0x1410000>; no-map; };
++		md2_mem: md@dfc00000 { reg = <0 0xdfc00000 0 0x430000>; no-map; };
++		md3_mem: md@e0800000 { reg = <0 0xe0800000 0 0x2c60000>; no-map; };
++		md4_mem: md@e5200000 { reg = <0 0xe5200000 0 0xe00000>; no-map; };
++		apmdnc_mem: ap-md-nc-smem@8e000000 { reg = <0 0x8e000000 0 0xe10000>; no-map; };
++		apmdc_mem: ap-md-c-smem@8c000000 { reg = <0 0x8c000000 0 0x16a0000>; no-map; };
++		sspm_ap_mem: sspm-ap-shared@9fd60000 { reg = <0 0x9fd60000 0 0x110000>; no-map; };
++		consys_emi_mem: consys-emi@7e000000 { reg = <0 0x7e000000 0 0x500000>; no-map; };
++		wifi_mem: wifi@bf000000 { compatible = "shared-dma-pool"; reg = <0 0xbf000000 0 0x600000>; no-map; };
++	};
++
++	reg_vsys: regulator-vsys {
++		compatible = "regulator-fixed";
++		regulator-name = "vsys";
++		regulator-always-on;
++		regulator-boot-on;
++	};
++};
++
++&pwrap {
++	status = "okay";
++
++	pmic: pmic {
++		/* stock: mt6366 on pwrap, irq pio 137 level high */
++		compatible = "mediatek,mt6358";
++		interrupt-controller;
++		interrupts-extended = <&pio 137 IRQ_TYPE_LEVEL_HIGH>;
++		#interrupt-cells = <2>;
++
++		/* regulator block taken from the zinwa q25 dts (same pmic, proven on 7.3) */
++		mt6366_regulator: mt6366-regulator {
++			compatible = "mediatek,mt6366-regulator", "mediatek,mt6358-regulator";
++
++			vsys-ldo1-supply = <&reg_vsys>;
++			vsys-ldo2-supply = <&reg_vsys>;
++			vsys-ldo3-supply = <&reg_vsys>;
++			vsys-vs1-supply = <&reg_vsys>;
++			vsys-vs2-supply = <&reg_vsys>;
++			vsys-vdram1-supply = <&reg_vsys>;
++			vsys-vcore-supply = <&reg_vsys>;
++			vsys-vpa-supply = <&reg_vsys>;
++			vsys-vproc11-supply = <&reg_vsys>;
++			vsys-vproc12-supply = <&reg_vsys>;
++			vsys-vgpu-supply = <&reg_vsys>;
++			vsys-vmodem-supply = <&reg_vsys>;
++			vs1-ldo1-supply = <&mt6366_vs1_reg>;
++			vs2-ldo1-supply = <&mt6366_vdram1_reg>;
++			vs2-ldo2-supply = <&mt6366_vs2_reg>;
++			vs2-ldo3-supply = <&mt6366_vs2_reg>;
++
++			mt6366_vdram1_reg: vdram1 {
++				regulator-name = "vdram1";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <2087500>;
++				regulator-ramp-delay = <12500>;
++				regulator-enable-ramp-delay = <0>;
++				regulator-always-on;
++				regulator-allowed-modes = <MT6397_BUCK_MODE_AUTO
++				                           MT6397_BUCK_MODE_FORCE_PWM>;
++			};
++
++			mt6366_vcore_reg: vcore {
++				regulator-name = "vcore";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <200>;
++				regulator-always-on;
++				regulator-allowed-modes = <MT6397_BUCK_MODE_AUTO
++				                           MT6397_BUCK_MODE_FORCE_PWM>;
++			};
++
++			/*
++			 * vpa: owned by the modem (SIM / RF PA supply). No DT node, as in
++			 * the vendor DT: with constraints, regulator late cleanup switched
++			 * it off ~31 s after boot underneath the running modem.
++			 */
++
++			mt6366_vproc11_reg: vproc11 {
++				regulator-name = "vproc11";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <200>;
++				regulator-always-on;
++				regulator-allowed-modes = <MT6397_BUCK_MODE_AUTO
++				                           MT6397_BUCK_MODE_FORCE_PWM>;
++			};
++
++			mt6366_vproc12_reg: vproc12 {
++				regulator-name = "vproc12";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <200>;
++				regulator-always-on;
++				regulator-allowed-modes = <MT6397_BUCK_MODE_AUTO
++				                           MT6397_BUCK_MODE_FORCE_PWM>;
++			};
++
++			mt6366_vgpu_reg: vgpu {
++				regulator-name = "vgpu";
++				regulator-min-microvolt = <675000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <200>;
++				regulator-always-on;
++				regulator-boot-on;
++				regulator-allowed-modes = <MT6397_BUCK_MODE_AUTO
++				                           MT6397_BUCK_MODE_FORCE_PWM>;
++
++				regulator-coupled-with = <&mt6366_vsram_gpu_reg>;
++				regulator-coupled-max-spread = <100000>;
++			};
++
++			mt6366_vs2_reg: vs2 {
++				regulator-name = "vs2";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <2087500>;
++				regulator-ramp-delay = <12500>;
++				regulator-enable-ramp-delay = <0>;
++				regulator-always-on;
++			};
++
++			mt6366_vmodem_reg: vmodem {
++				regulator-name = "vmodem";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <900>;
++				regulator-always-on;
++				regulator-allowed-modes = <MT6397_BUCK_MODE_AUTO
++				                           MT6397_BUCK_MODE_FORCE_PWM>;
++			};
++
++			mt6366_vs1_reg: vs1 {
++				regulator-name = "vs1";
++				regulator-min-microvolt = <1000000>;
++				regulator-max-microvolt = <2587500>;
++				regulator-ramp-delay = <12500>;
++				regulator-enable-ramp-delay = <0>;
++				regulator-always-on;
++			};
++
++			/* LPDDR4X, always on */
++			mt6366_vdram2_reg: vdram2 {
++				regulator-name = "vdram2";
++				regulator-min-microvolt = <600000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <3300>;
++				regulator-always-on;
++			};
++
++			/*
++			 * vsim1: owned by the modem (SIM / RF PA supply). No DT node, as in
++			 * the vendor DT: with constraints, regulator late cleanup switched
++			 * it off ~31 s after boot underneath the running modem.
++			 */
++
++			mt6366_vibr_reg: vibr {
++				regulator-name = "vibr";
++				regulator-min-microvolt = <1200000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-enable-ramp-delay = <60>;
++			};
++
++			mt6366_vrf12_reg: vrf12 {
++				regulator-name = "vrf12";
++				regulator-min-microvolt = <1200000>;
++				regulator-max-microvolt = <1200000>;
++				regulator-enable-ramp-delay = <120>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			mt6366_vio18_reg: vio18 {
++				regulator-name = "vio18";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <2700>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			mt6366_vusb_reg: vusb {
++				regulator-name = "vusb";
++				regulator-min-microvolt = <3000000>;
++				regulator-max-microvolt = <3100000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-always-on;
++			};
++
++			mt6366_vcamio_reg: vcamio {
++				regulator-name = "vcamio";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <325>;
++			};
++
++			mt6366_vcamd_reg: vcamd {
++				regulator-name = "vcamd";
++				regulator-min-microvolt = <900000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <325>;
++			};
++
++			mt6366_vcn18_reg: vcn18 {
++				regulator-name = "vcn18";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			mt6366_vfe28_reg: vfe28 {
++				regulator-name = "vfe28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			mt6366_vsram_proc11_reg: vsram-proc11 {
++				regulator-name = "vsram_proc11";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <240>;
++				regulator-always-on;
++			};
++
++			mt6366_vcn28_reg: vcn28 {
++				regulator-name = "vcn28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			mt6366_vsram_others_reg: vsram-others {
++				regulator-name = "vsram_others";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <240>;
++				regulator-always-on;
++			};
++
++			mt6366_vsram_core_reg: vsram-core {
++				regulator-name = "vsram_core";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-enable-ramp-delay = <240>;
++				regulator-always-on;
++			};
++
++			mt6366_vsram_gpu_reg: vsram-gpu {
++				regulator-name = "vsram_gpu";
++				regulator-min-microvolt = <775000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <240>;
++				regulator-always-on;
++				regulator-boot-on;
++
++				regulator-coupled-with = <&mt6366_vgpu_reg>;
++				regulator-coupled-max-spread = <100000>;
++			};
++
++			mt6366_vxo22_reg: vxo22 {
++				regulator-name = "vxo22";
++				regulator-min-microvolt = <2200000>;
++				regulator-max-microvolt = <2200000>;
++				regulator-enable-ramp-delay = <120>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			mt6366_vefuse_reg: vefuse {
++				regulator-name = "vefuse";
++				regulator-min-microvolt = <1700000>;
++				regulator-max-microvolt = <1900000>;
++				regulator-enable-ramp-delay = <270>;
++			};
++
++			mt6366_vaux18_reg: vaux18 {
++				regulator-name = "vaux18";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			mt6366_vmch_reg: vmch {
++				regulator-name = "vmch";
++				regulator-min-microvolt = <2900000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-enable-ramp-delay = <60>;
++				regulator-always-on;
++			};
++
++			mt6366_vbif28_reg: vbif28 {
++				regulator-name = "vbif28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <270>;
++				/*
++				 * Pull-up supply of the battery NTC divider
++				 * (vendor RBAT_PULL_UP_VOLT). Without it
++				 * BAT_TEMP collapses and battery-thermal trips.
++				 */
++				regulator-always-on;
++				regulator-boot-on;
++			};
++
++			mt6366_vsram_proc12_reg: vsram-proc12 {
++				regulator-name = "vsram_proc12";
++				regulator-min-microvolt = <500000>;
++				regulator-max-microvolt = <1293750>;
++				regulator-ramp-delay = <6250>;
++				regulator-enable-ramp-delay = <240>;
++				regulator-always-on;
++			};
++
++			mt6366_vcama1_reg: vcama1 {
++				regulator-name = "vcama1";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <3000000>;
++				regulator-enable-ramp-delay = <325>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			mt6366_vemc_reg: vemc {
++				regulator-name = "vemc";
++				regulator-min-microvolt = <2900000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-enable-ramp-delay = <60>;
++				regulator-boot-on;
++			};
++
++			mt6366_vio28_reg: vio28 {
++				regulator-name = "vio28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			mt6366_va12_reg: va12 {
++				regulator-name = "va12";
++				regulator-min-microvolt = <1200000>;
++				regulator-max-microvolt = <1200000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-always-on;
++			};
++
++			mt6366_vrf18_reg: vrf18 {
++				regulator-name = "vrf18";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <120>;
++			};
++
++			mt6366_vcn33_reg: vcn33 {
++				regulator-name = "vcn33";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3500000>;
++				regulator-enable-ramp-delay = <270>;
++			};
++
++			mt6366_vcama2_reg: vcama2 {
++				regulator-name = "vcama2";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <3000000>;
++				regulator-enable-ramp-delay = <325>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			mt6366_vmc_reg: vmc {
++				regulator-name = "vmc";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-enable-ramp-delay = <60>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			mt6366_vldo28_reg: vldo28 {
++				regulator-name = "vldo28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			mt6366_vaud28_reg: vaud28 {
++				regulator-name = "vaud28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <270>;
++				regulator-boot-on;
++				regulator-always-on;
++			};
++
++			/*
++			 * vsim2: owned by the modem (SIM / RF PA supply). No DT node, as in
++			 * the vendor DT: with constraints, regulator late cleanup switched
++			 * it off ~31 s after boot underneath the running modem.
++			 */
++
++		};
++
++		mt6358_rtc: rtc {
++			compatible = "mediatek,mt6358-rtc";
++		};
++
++		pmic_adc: adc {
++			compatible = "mediatek,mt6358-auxadc";
++			#io-channel-cells = <1>;
++		};
++
++		mt6358_keys: keys {
++			compatible = "mediatek,mt6358-keys";
++
++			power-off-time-sec = <10>;
++			mediatek,long-press-mode = <1>;
++
++			power {
++				linux,keycodes = <KEY_POWER>;
++				wakeup-source;
++			};
++
++			/* stock sw-rstkey is KEY_HOME; probably not wired on this board */
++			home {
++				linux,keycodes = <KEY_HOME>;
++			};
++		};
++	};
++};
++
++&{/soc} {
++	/*
++	 * stock "mediatek,kp" @10010000, irq SPI 106, clk26m. Board overlay map
++	 * (single-key mode, index = row * 9 + col): 0 VOLUMEUP, 1 VOLUMEDOWN,
++	 * 2 = vendor code 0xf9 (the red programmable key) -> KEY_PROG1.
++	 */
++	keypad: keypad@10010000 {
++		compatible = "mediatek,mt6779-keypad";
++		reg = <0 0x10010000 0 0x1000>;
++		interrupts = <GIC_SPI 106 IRQ_TYPE_EDGE_RISING 0>;	/* stock: <0 0x6a 1 0> */
++		clocks = <&clk26m>;
++		clock-names = "kpd";
++		keypad,num-rows = <8>;
++		keypad,num-columns = <9>;
++		debounce-delay-ms = <32>;
++		linux,keymap = <MATRIX_KEY(0, 0, KEY_VOLUMEUP)
++				MATRIX_KEY(0, 1, KEY_VOLUMEDOWN)
++				MATRIX_KEY(0, 2, KEY_PROG1)>;
++		wakeup-source;
++	};
++};
++
++&mfg0 {
++	domain-supply = <&mt6366_vgpu_reg>;
++};
++
++/* reboot modes as in stock: "reboot bootloader" lands in lk fastboot */
++&toprgu {
++	compatible = "mediatek,mt6789-wdt", "mediatek,mt6589-wdt", "syscon", "simple-mfd";
++
++	reboot-mode {
++		compatible = "syscon-reboot-mode";
++		offset = <0x24>;
++		mask = <0x0f>;
++		mode-charger = <0x01>;
++		mode-recovery = <0x02>;
++		mode-bootloader = <0x03>;
++	};
++};
++
++/* device mode only until the rt1711h tcpc is wired up (stage C) */
++&usb2 {
++	status = "okay";
++	dr_mode = "peripheral";
++	maximum-speed = "high-speed";
++};
++
++&u2phy {
++	status = "okay";
++};
++
++/* microsd: stock mmc1 okay, card detect pio 7 active low */
++&mmc1 {
++	status = "okay";
++
++	pinctrl-names = "default", "state_uhs";
++	pinctrl-0 = <&mmc1_pins_default>;
++	pinctrl-1 = <&mmc1_pins_default>;
++
++	bus-width = <4>;
++	max-frequency = <200000000>;
++
++	cap-sd-highspeed;
++	sd-uhs-sdr12;
++	sd-uhs-sdr25;
++	sd-uhs-sdr50;
++	sd-uhs-sdr104;
++	sd-uhs-ddr50;
++
++	cd-debounce-delay-ms = <0>;
++	cd-gpios = <&pio 7 GPIO_ACTIVE_LOW>;
++
++	vmmc-supply = <&mt6366_vmch_reg>;
++	vqmmc-supply = <&mt6366_vmc_reg>;
++};
++
++&uart0 {
++	status = "okay";
++};
++
++/*
++ * i2c buses with known parts, enabled without child nodes for the read-only survey
++ * (lk leaves the pins muxed, same as on the q25). stock speeds: i2c0 400 kHz,
++ * i2c5 1 MHz; 100 kHz elsewhere until the devices are identified.
++ */
++/*
++ * touch. the original screen had a chipsemi chsc5xxx @2e; this unit's replacement
++ * screen carries a goodix gt917s (product id "917S" at 0x8140, fw 0x0200), which
++ * answers at 0x14 because the int line is pulled high during reset. lk leaves
++ * reset (gpio 152) low; the goodix driver runs its own reset sequence.
++ * no supplies declared: the controller is powered whenever the screen is.
++ */
++&i2c0 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	touchscreen@14 {
++		compatible = "goodix,gt917s";
++		reg = <0x14>;
++		interrupts-extended = <&pio 9 IRQ_TYPE_EDGE_FALLING>;
++		irq-gpios = <&pio 9 GPIO_ACTIVE_HIGH>;
++		reset-gpios = <&pio 152 GPIO_ACTIVE_HIGH>;
++		touchscreen-size-x = <480>;
++		touchscreen-size-y = <854>;
++	};
++};
++
++/* nfc thn31 @28 */
++&i2c3 {
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
++/* rt1711h tcpc @4e, rt9471 charger @53, unknown @18 */
++&i2c5 {
++	clock-frequency = <100000>;
++	status = "okay";
++
++	/*
++	 * richtek rt9471d switching charger. ce# on gpio 150 (low = charging
++	 * allowed), irq on gpio 4. the driver resets the chip at probe, which
++	 * leaves charge voltage at the 4.20 V default: below stock 4.45 V on
++	 * purpose, the cell is worn.
++	 */
++	charger: charger@53 {
++		compatible = "richtek,rt9471";
++		reg = <0x53>;
++		charge-enable-gpios = <&pio 150 GPIO_ACTIVE_LOW>;
++		interrupts-extended = <&pio 4 IRQ_TYPE_EDGE_FALLING>;
++		wakeup-source;
++
++		usb-otg-vbus-regulator {
++			regulator-name = "usb-otg-vbus";
++			regulator-min-microvolt = <4850000>;
++			regulator-max-microvolt = <5300000>;
++			regulator-min-microamp = <500000>;
++			regulator-max-microamp = <1200000>;
++		};
++	};
++
++	/*
++	 * richtek rt1711h type-c port controller, irq on gpio 13 (the dtbo
++	 * overrides the base dt's gpio 42). first bring-up: sink and device
++	 * only, so the usb gadget we depend on is never switched to host.
++	 * sink pdo matches stock: 5 V 2 A.
++	 */
++	typec@4e {
++		compatible = "richtek,rt1711h";
++		reg = <0x4e>;
++		interrupts-extended = <&pio 13 IRQ_TYPE_LEVEL_LOW>;
++		wakeup-source;
++
++		connector {
++			compatible = "usb-c-connector";
++			label = "USB-C";
++			power-role = "sink";
++			data-role = "device";
++			sink-pdos = <PDO_FIXED(5000, 2000, PDO_FIXED_USB_COMM)>;
++			op-sink-microwatt = <10000000>;
++			/*
++			 * the battery keeps the phone up, so tcpm may open cc during
++			 * its startup port reset. without this it keeps rd applied,
++			 * the chip sees no cc change and a cable already plugged in
++			 * at boot is never reported.
++			 */
++			self-powered;
++		};
++	};
++};
++
++/* lcd bias @3e, oz8806 gauge @2f, fs16xx amp @34, lm3643 flash @63, unknown @65/@66 */
++&i2c6 {
++	clock-frequency = <100000>;
++	status = "okay";
++
++	/* read-only battery monitor, 10 mohm sense resistor (vendor config) */
++	fuel-gauge@2f {
++		compatible = "o2micro,oz8806";
++		reg = <0x2f>;
++		o2micro,rsense-micro-ohms = <10000>;
++		monitored-battery = <&battery>;
++		power-supplies = <&charger>;
++	};
++};
++
++/* aw2033 notification led @45 */
++&i2c7 {
++	clock-frequency = <100000>;
++	status = "okay";
++};
++
++/* ufs exactly as on the zinwa q25 (stock vcc-supply is vemc here too) */
++&ufsphy {
++	status = "disabled";
++};
++
++&ufs {
++	status = "okay";
++	/delete-property/ phys;
++	vcc-supply = <&mt6366_vemc_reg>;
++	clocks = <&infracfg_ao CLK_IFRAO_UFS>,
++	         <&infracfg_ao CLK_IFRAO_UFS_SAP_BCLK>,
++	         <&infracfg_ao CLK_IFRAO_UNIPRO_TICK>,
++	         <&infracfg_ao CLK_IFRAO_UNIPRO_SYSCLK>,
++	         <&infracfg_ao CLK_IFRAO_UFS_AES>,
++	         <&topckgen CLK_TOP_AES_UFSFDE>,
++	         <&topckgen CLK_TOP_UFS>,
++	         <&topckgen CLK_TOP_UFS_SEL>;
++	clock-names = "ufs", "ufs_mp", "unipro_tick", "unipro_sys",
++	              "ufs_aes", "ufsfde_ck", "ufs_ck", "ufs_sel";
++	freq-table-hz = <0 0>, <0 0>, <0 0>, <0 0>,
++	                <0 0>, <0 0>, <0 0>, <0 0>;
++};
++
++&pio {
++	consys_pins_default: consys-default-state {
++	};
++
++	/* stock gps_l1_lna (GPIO25) / gps_l5_lna (GPIO26): both lnas off */
++	gpslna_pins_init: gpslna-init-state {
++		pins-l1 {
++			pinmux = <PINMUX_GPIO25__FUNC_GPIO25>;
++			output-low;
++		};
++		pins-l5 {
++			pinmux = <PINMUX_GPIO26__FUNC_GPIO26>;
++			output-low;
++		};
++	};
++
++	gpslna_pins_oh: gpslna-high-state {
++		pins-l1 {
++			pinmux = <PINMUX_GPIO25__FUNC_GPIO25>;
++			output-high;
++		};
++	};
++
++	gpslna_pins_ol: gpslna-low-state {
++		pins-l1 {
++			pinmux = <PINMUX_GPIO25__FUNC_GPIO25>;
++			output-low;
++		};
++	};
++
++	disp_pwm0_pins: disp-pwm0-pins {
++		pins-pwm {
++			pinmux = <PINMUX_GPIO84__FUNC_DISP_PWM>;
++		};
++	};
++
++	mmc1_pins_default: mmc1-pins-default-state {
++		pins-clk {
++			pinmux = <PINMUX_GPIO71__FUNC_MSDC1_CLK>;
++			drive-strength = <3>;
++			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
++		};
++
++		pins-cmd-dat {
++			pinmux = <PINMUX_GPIO73__FUNC_MSDC1_DAT0>,
++				 <PINMUX_GPIO74__FUNC_MSDC1_DAT1>,
++				 <PINMUX_GPIO75__FUNC_MSDC1_DAT2>,
++				 <PINMUX_GPIO76__FUNC_MSDC1_DAT3>,
++				 <PINMUX_GPIO72__FUNC_MSDC1_CMD>;
++			input-enable;
++			drive-strength = <3>;
++			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
++		};
++	};
++};
++
++/*
++ * backlight: stock mtk_leds is "mediatek,pwm-leds" on disp_pwm, period 0x99d9 ns,
++ * 11-bit hw brightness. read back at handoff: gpio 84 in DISP_PWM mode, gpio 153
++ * (lcm_led_en) high, disp_pwm EN=1 at full duty. pwm-backlight keeps it on at
++ * probe because both the pwm and the enable gpio are already on.
++ */
++/*
++ * display: ovl0 -> rdma0 -> dsi0, as on the zinwa q25. lk leaves dsi0 in video
++ * mode; the dsi driver keeps that link (patches 0024/0031) and the panel is then
++ * reset and re-initialised by panel-sitronix-st7701.
++ */
++&mutex {
++	status = "okay";
++};
++
++&mipi_tx0 {
++	status = "okay";
++};
++
++&ovl0 {
++	status = "okay";
++};
++
++&rdma0 {
++	status = "okay";
++};
++
++&dsi0 {
++	#address-cells = <1>;
++	#size-cells = <0>;
++	status = "okay";
++
++	panel@0 {
++		compatible = "zhunyi,z30043", "sitronix,st7701";
++		reg = <0>;
++		VCC-supply = <&lcm_vci>;
++		IOVCC-supply = <&lcm_vio>;
++		reset-gpios = <&pio 85 GPIO_ACTIVE_HIGH>;
++		backlight = <&backlight>;
++
++		port {
++			panel_in: endpoint {
++				remote-endpoint = <&dsi_out>;
++			};
++		};
++	};
++
++	port {
++		dsi_out: endpoint {
++			remote-endpoint = <&panel_in>;
++		};
++	};
++};
++
++&disp_pwm0 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&disp_pwm0_pins>;
++	status = "okay";
++};
++
++&pwm0 {
++	status = "disabled";
++};
++
++/* arm mali-g57 mc2 on panfrost, as on the zinwa q25 (same soc) */
++&gpu {
++	mali-supply = <&mt6366_vgpu_reg>;
++	assigned-clocks = <&topckgen CLK_TOP_MFG_PLL_SEL>;
++	assigned-clock-parents = <&topckgen CLK_TOP_MFGPLL>;
++	status = "okay";
++};
++
++/*
++ * CONNSYS (wi-fi / bluetooth / gps / fm combo), driven by the vendor wmt and
++ * gen4m modules from kernel/vendor-mediatek. values from the stock devicetree;
++ * the emi carve-outs are the fixed lk allocations reserved above, since lk's
++ * runtime emi-addr fixup does not reach our built-in dtb.
++ */
++/ {
++	soc {
++		btif: btif@1100c000 {
++			compatible = "mediatek,btif";
++			reg = <0 0x1100c000 0 0x1000>,
++			      <0 0x10217b00 0 0x80>,
++			      <0 0x10217b80 0 0x80>;
++			interrupts = <GIC_SPI 190 IRQ_TYPE_LEVEL_HIGH 0>,
++				     <GIC_SPI 184 IRQ_TYPE_LEVEL_HIGH 0>,
++				     <GIC_SPI 185 IRQ_TYPE_LEVEL_HIGH 0>;
++			clocks = <&infracfg_ao CLK_IFRAO_BTIF>,
++				 <&infracfg_ao CLK_IFRAO_AP_DMA>;
++			clock-names = "btifc", "apdmac";
++		};
++
++		consys: consys@18002000 {
++			compatible = "mediatek,mt6789-consys";
++			#thermal-sensor-cells = <0>;
++			#address-cells = <2>;
++			#size-cells = <2>;
++			reg = <0 0x18002000 0 0x1000>,
++			      <0 0x10007000 0 0x100>,
++			      <0 0x10001000 0 0x1000>,
++			      <0 0x10006000 0 0x1000>,
++			      <0 0x18007000 0 0x1000>,
++			      <0 0x180b1000 0 0x1000>,
++			      <0 0x180a3000 0 0x1000>,
++			      <0 0x180a5000 0 0x800>,
++			      <0 0x180c1000 0 0x1000>,
++			      <0 0x18004000 0 0x1000>,
++			      <0 0x1024c000 0 0x40>,
++			      <0 0x10003000 0 0x1000>;
++			interrupts = <GIC_SPI 410 IRQ_TYPE_LEVEL_HIGH 0>,
++				     <GIC_SPI 111 IRQ_TYPE_LEVEL_HIGH 0>,
++				     <GIC_SPI 411 IRQ_TYPE_LEVEL_HIGH 0>;
++			power-domains = <&spm MT6789_POWER_DOMAIN_CONN>;
++			emi-addr = <0x7e000000>;
++			emi-size = <0x500000>;
++			emi-alignment = <0x1000000>;
++			emi-max-addr = <0x80000000>;
++			pmic = <&pmic>;
++			vcn18-supply = <&mt6366_vcn18_reg>;
++			vcn28-supply = <&mt6366_vcn28_reg>;
++			vcn33_bt-supply = <&mt6366_vcn33_reg>;
++			vcn33_wifi-supply = <&mt6366_vcn33_reg>;
++			clocks = <&infracfg_ao CLK_IFRAO_CCIF4_AP>;
++			clock-names = "ccif";
++			pinctrl-names = "default", "gps_lna_state_init",
++					"gps_lna_state_oh", "gps_lna_state_ol";
++			pinctrl-0 = <&consys_pins_default>;
++			pinctrl-1 = <&gpslna_pins_init>;
++			pinctrl-2 = <&gpslna_pins_oh>;
++			pinctrl-3 = <&gpslna_pins_ol>;
++		};
++
++		wifi: wifi@18000000 {
++			compatible = "mediatek,wifi";
++			reg = <0 0x18000000 0 0x100000>;
++			interrupts = <GIC_SPI 409 IRQ_TYPE_LEVEL_HIGH 0>;
++			memory-region = <&wifi_mem>;
++			emi-addr = <0x00>;
++			emi-size = <0x600000>;
++			emi-alignment = <0x1000000>;
++			emi-max-addr = <0xc0000000>;
++		};
++	};
++};
++
++/*
++ * cpu idle: the core and cluster power-down states from the stock tree, entered through psci
++ * cpu_suspend (same tf-a as stock). mcusysoff needs the irq remain list from kernel/jelly-lpm; the system_* states are left out.
++ */
++/ {
++	cpus {
++		idle-states {
++			entry-method = "psci";
++
++			cpuoff_l: cpu-off-l {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010001>;
++				local-timer-stop;
++				entry-latency-us = <50>;
++				exit-latency-us = <100>;
++				min-residency-us = <1600>;
++			};
++
++			cpuoff_b: cpu-off-b {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x00010002>;
++				local-timer-stop;
++				entry-latency-us = <50>;
++				exit-latency-us = <100>;
++				min-residency-us = <1400>;
++			};
++
++			clusteroff_l: cluster-off-l {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x01010101>;
++				local-timer-stop;
++				entry-latency-us = <100>;
++				exit-latency-us = <250>;
++				min-residency-us = <2100>;
++			};
++
++			clusteroff_b: cluster-off-b {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x01010102>;
++				local-timer-stop;
++				entry-latency-us = <100>;
++				exit-latency-us = <250>;
++				min-residency-us = <1900>;
++			};
++			mcusysoff: mcusys-off {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x01010701>;
++				local-timer-stop;
++				entry-latency-us = <450>;
++				exit-latency-us = <600>;
++				min-residency-us = <4000>;
++			};
++		};
++	};
++};
++
++&cpu0 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
++&cpu1 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
++&cpu2 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
++&cpu3 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
++&cpu4 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
++&cpu5 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
++&cpu6 { cpu-idle-states = <&cpuoff_b &clusteroff_b &mcusysoff>; };
++&cpu7 { cpu-idle-states = <&cpuoff_b &clusteroff_b &mcusysoff>; };
++
++/*
++ * video decoder: mediatek's vendor vcu (bridge to the vpud daemon) + vcodec decoder, built
++ * out of tree in kernel/jelly-vcodec. no iommu here: the larb ports run in physical-address
++ * mode and buffers stay below 4 GiB (default 32-bit dma mask).
++ */
++&pd_vdec {
++	status = "okay";
++};
++
++&larb4 {
++	status = "okay";
++};
++
++/ {
++	soc {
++		vcu: vcu@16000000 {
++			compatible = "mediatek-vcu";
++			mediatek,vcuid = <0>;
++			mediatek,vcuname = "vcu";
++			mediatek,vcu-off = <0>;
++			reg = <0 0x16000000 0 0x40000>,
++			      <0 0x17020000 0 0x10000>,
++			      <0 0x17820000 0 0x10000>;
++			mediatek,dec_gce_th_num = <1>;
++			mediatek,enc_gce_th_num = <2>;
++			mboxes = <&gce0 7 1>, <&gce0 12 1>, <&gce0 23 1>;
++			gce-event-names = "venc_eof", "venc_cmdq_pause_done", "venc_mb_done",
++					  "venc_sps_done", "venc_pps_done", "venc_128B_cnt_done",
++					  "vdec_pic_start", "vdec_decode_done", "vdec_pause",
++					  "vdec_dec_error", "vdec_mc_busy_overflow_timeout",
++					  "vdec_all_dram_req_done", "vdec_ini_fetch_rdy",
++					  "vdec_process_flag", "vdec_search_start_code_done",
++					  "vdec_ref_reorder_done", "vdec_wp_tble_done",
++					  "vdec_count_sram_clr_done", "vdec_gce_cnt_op_threshold";
++			gce-events = <&gce0 0x81>, <&gce0 0x82>, <&gce0 0x84>, <&gce0 0x89>,
++				     <&gce0 0x88>, <&gce0 0x85>, <&gce0 0x00>, <&gce0 0x01>,
++				     <&gce0 0x02>, <&gce0 0x03>, <&gce0 0x04>, <&gce0 0x05>,
++				     <&gce0 0x06>, <&gce0 0x07>, <&gce0 0x08>, <&gce0 0x09>,
++				     <&gce0 0x0a>, <&gce0 0x0b>, <&gce0 0x0f>;
++			gce-gpr = <10 11>;
++			gce_norm_token = /bits/ 16 <0x2b8>;
++			gce_sec_token = /bits/ 16 <0x2b9>;
++		};
++
++		vdec: vdec@16000000 {
++			compatible = "mediatek,mt6789-vcodec-dec";
++			mediatek,platform = "platform:mt6789";
++			mediatek,ipm = <1>;
++			reg = <0 0x16000000 0 0x1000>, <0 0x1602f000 0 0x1000>,
++			      <0 0x16020000 0 0x1000>, <0 0x16021000 0 0x1000>,
++			      <0 0x16023000 0 0x1000>, <0 0x16025000 0 0x4000>;
++			reg-names = "VDEC_BASE", "VDEC_SYS", "VDEC_VLD", "VDEC_MC", "VDEC_MV",
++				    "VDEC_MISC";
++			interrupts = <GIC_SPI 458 IRQ_TYPE_LEVEL_HIGH 0>;
++			mediatek,larbs = <&larb4>;
++			mediatek,vcu = <&vcu>;
++			power-domains = <&spm MT6789_POWER_DOMAIN_VDEC>;
++			clocks = <&topckgen CLK_TOP_VDEC_SEL>,
++				 <&vdecsys CLK_VDE2_VDEC_CKEN>,
++				 <&vdecsys CLK_VDE2_VDEC_ACTIVE>,
++				 <&vdecsys CLK_VDE2_LARB1_CKEN>;
++			clock-names = "vdec_sel", "vdec_cken", "vdec_active", "vdec_larb";
++		};
++	};
++};
