@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Sensor calibration
+Comment=Calibrate the motion sensor used for auto-rotate
+Exec=jelly-sensor-calibration
+Icon=preferences-system
+Categories=Settings;HardwareSettings;
+StartupNotify=true

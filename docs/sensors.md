@@ -21,14 +21,30 @@ chip directly and the SCP is not needed.
   `/var/lib/jelly/imu-accel-bias` ("x y z", raw counts). That file is per
   phone and is never committed.
 
-### Measuring the offsets
+### Calibrating a phone
 
-Write `0 0 0` to the three `calibbias` files, then read the raw values
-(average a few seconds, phone still) in six positions: upright, upside
-down, left edge down, right edge down, flat screen up, flat screen down.
-Each axis's offset is the mean of its two readings with that axis pointing
-up and down (`(up + down) / 2`). Write them to the file and reload the
-module, or write the `calibbias` files directly.
+Every phone has its own offsets, so do this once after installing (and
+again if rotation picks the wrong direction):
+
+- **Sensor calibration app** (`jelly-sensor-calibration`, in the app
+  drawer). It shows six positions one at a time: upright, upside down, left
+  edge down, right edge down, flat screen up, flat screen down. For each,
+  tap Measure and hold the phone still. After a second it beeps once a
+  second for three seconds, with a green frame round the screen, and gives
+  a higher beep when done; a low double beep means the phone moved, so
+  measure again. At the end it shows the offsets; Save writes them to
+  `/var/lib/jelly/imu-accel-bias` and applies them at once. Auto-rotate is
+  held while it runs. Closing without saving keeps the old offsets.
+- **Terminal version** (`sudo jelly-imu-calibrate`): same six positions in
+  any order, detected on its own when the phone is still. `--dry-run`
+  measures without saving.
+
+Both run each axis's offset as the mean of its readings pointing up and
+down, and refuse a result where an axis never pointed clearly both ways.
+
+Permissions: `71-jelly-imu.rules` gives the input group write access to
+the `calibbias` files, and `usr/lib/tmpfiles.d/jelly-imu.conf` makes the
+offsets file writable by that group, so the app runs as the normal user.
 
 ### Auto-rotate
 

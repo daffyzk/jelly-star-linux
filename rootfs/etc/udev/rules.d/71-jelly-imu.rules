@@ -1,2 +1,3 @@
-# jelly star: apply the imu's accelerometer offsets when it appears
-ACTION=="add", SUBSYSTEM=="iio", ATTR{name}=="sh3001", RUN+="/usr/lib/jelly/jelly-imu-calib /sys%p"
+# jelly star: apply the imu's accelerometer offsets when it appears, and let
+# the input group change them (the sensor calibration app runs as the user)
+ACTION=="add", SUBSYSTEM=="iio", ATTR{name}=="sh3001", RUN+="/bin/sh -c 'chgrp input /sys%p/in_accel_*_calibbias; chmod g+w /sys%p/in_accel_*_calibbias'", RUN+="/usr/lib/jelly/jelly-imu-calib /sys%p"

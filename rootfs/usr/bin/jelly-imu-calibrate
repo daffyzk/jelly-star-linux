@@ -1,0 +1,142 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0
+"""Measure the jelly star's accelerometer zero offsets (sh3001).
+
+The phone goes through six still positions, each axis once pointing up and
+once down. Any order: the tool waits until the phone is still and keeps
+each position that differs from the ones it has (faces of the phone are at
+least 1.4 g apart; offsets can be close to 1 g, so it doesn't guess the
+face from the readings). With six, each axis's up and down are the
+positions where it reads highest and lowest, and its offset is their mean. The result goes to /var/lib/jelly/imu-accel-bias (read at
+boot by /usr/lib/jelly/jelly-imu-calib) and is applied at once.
+
+Run as root, from ssh or a terminal on the phone: jelly-imu-calibrate
+"""
+import argparse
+import glob
+import os
+import statistics
+import sys
+import time
+
+BIAS_FILE = '/var/lib/jelly/imu-accel-bias'
+ONE_G = 16384  # raw counts per g at the driver's +-2 g range
+AXES = 'xyz'
+# the faces, by the raw axis that reads gravity and its sign (raw driver
+# axes, before the board's mount matrix; checked on the phone)
+FACES = {
+    ('y', +1): 'upright (portrait, top edge up)',
+    ('y', -1): 'upside down (top edge down)',
+    ('x', +1): 'on its left edge (left edge down)',
+    ('x', -1): 'on its right edge (right edge down)',
+    ('z', +1): 'flat, screen up',
+    ('z', -1): 'flat, screen down',
+}
+# a still window: spread under 0.05 g per axis (hand-held is fine)
+STILL_SD = 0.05 * ONE_G
+# a new position: at least 1 g from every one already kept
+NEW_POS = 1.0 * ONE_G
+
+
+def find_device():
+    for name in glob.glob('/sys/bus/iio/devices/iio:device*/name'):
+        with open(name) as f:
+            if f.read().strip() == 'sh3001':
+                return os.path.dirname(name)
+    sys.exit('no sh3001 found: is the sh3001 module loaded?')
+
+
+def rd(dev, attr):
+    with open(f'{dev}/{attr}') as f:
+        return int(f.read())
+
+
+def wr(dev, attr, val):
+    with open(f'{dev}/{attr}', 'w') as f:
+        f.write(f'{val}\n')
+
+
+def window(dev, seconds=1.0, rate=20):
+    samples = []
+    for _ in range(int(seconds * rate)):
+        samples.append([rd(dev, f'in_accel_{a}_raw') for a in AXES])
+        time.sleep(1 / rate)
+    cols = list(zip(*samples))
+    return [statistics.mean(c) for c in cols], [statistics.pstdev(c) for c in cols]
+
+
+def dist(a, b):
+    return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
+def guess_face(mean, bias):
+    # a label for the progress line only, from the offsets in use before
+    v = [m - b for m, b in zip(mean, bias)]
+    i = max(range(3), key=lambda k: abs(v[k]))
+    return FACES[(AXES[i], 1 if v[i] > 0 else -1)]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--dry-run', action='store_true',
+                    help='measure and print the offsets, but save and apply nothing')
+    args = ap.parse_args()
+    if os.geteuid() != 0 and not args.dry_run:
+        sys.exit('run as root (it writes the driver offsets and ' + BIAS_FILE + ')')
+
+    dev = find_device()
+    old = [rd(dev, f'in_accel_{a}_calibbias') for a in AXES]
+    if not args.dry_run:
+        for a in AXES:
+            wr(dev, f'in_accel_{a}_calibbias', 0)
+    else:
+        print('dry run: the readings include the current offsets', old)
+
+    print('Put the phone in each of these positions, in any order, and hold it')
+    print('still (or rest it against something) until it says "got it":')
+    for face in FACES.values():
+        print('  -', face)
+    print()
+
+    have_bias = any(old)
+    got = []
+    try:
+        while len(got) < 6:
+            mean, sd = window(dev)
+            if max(sd) > STILL_SD:
+                continue
+            if any(dist(mean, g) < NEW_POS for g in got):
+                continue
+            got.append(mean)
+            label = f' (looks like: {guess_face(mean, old)})' if have_bias else ''
+            print(f'got it: position {len(got)}/6{label}')
+    except KeyboardInterrupt:
+        if not args.dry_run:
+            for a, v in zip(AXES, old):
+                wr(dev, f'in_accel_{a}_calibbias', v)
+        sys.exit('\nstopped; the old offsets are back')
+
+    bias = []
+    for i, a in enumerate(AXES):
+        hi = max(range(6), key=lambda k: got[k][i])
+        lo = min(range(6), key=lambda k: got[k][i])
+        up, down = got[hi][i], got[lo][i]
+        if (up - down) / 2 < 0.7 * ONE_G:
+            sys.exit(f'{a}: never saw it point up and down; run it again')
+        bias.append(round((up + down) / 2))
+        print(f'{a}: offset {bias[-1]:+d} counts ({bias[-1] / ONE_G:+.3f} g), '
+              f'gain {(up - down) / 2 / ONE_G:.3f} g per g')
+
+    if args.dry_run:
+        print('dry run: nothing saved')
+        return
+    os.makedirs(os.path.dirname(BIAS_FILE), exist_ok=True)
+    with open(BIAS_FILE, 'w') as f:
+        f.write(' '.join(str(b) for b in bias) + '\n')
+    for a, b in zip(AXES, bias):
+        wr(dev, f'in_accel_{a}_calibbias', b)
+    print(f'saved to {BIAS_FILE} and applied')
+
+
+if __name__ == '__main__':
+    main()

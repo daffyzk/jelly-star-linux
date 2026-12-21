@@ -1,0 +1,358 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0
+"""Sensor calibration for the jelly star: the accelerometer's zero offsets.
+
+A small GTK app. It walks through six positions, each axis once pointing up
+and once down. For each: tap Measure, hold still; after a second it beeps
+once a second while it measures, then a higher beep when the position is
+done (a low double beep means the phone moved: try again). Each axis's
+offset is the mean of its up and down readings. Saving writes
+/var/lib/jelly/imu-accel-bias, which /usr/lib/jelly/jelly-imu-calib loads
+at boot, and applies the offsets at once. Auto-rotate is held while it runs.
+
+The terminal version is jelly-imu-calibrate; docs/sensors.md explains both.
+"""
+import glob
+import math
+import os
+import statistics
+import struct
+import subprocess
+import sys
+import wave
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+
+APP_ID = 'org.jellystar.SensorCalibration'
+BIAS_FILE = '/var/lib/jelly/imu-accel-bias'
+ONE_G = 16384           # raw counts per g at the driver's +-2 g range
+AXES = 'xyz'
+WAIT_MS = 1000          # after tapping Measure, before the first beep
+MEASURE_S = 3           # seconds of samples, one beep each
+SAMPLE_MS = 50
+STILL_SD = 0.05 * ONE_G  # spread allowed per axis (hand-held is fine)
+NEW_POS = 1.0 * ONE_G    # faces are at least 1.4 g apart
+# a green frame round the screen while it measures
+CSS = b'''
+.measuring-frame { border: 16px solid #2ec27e; }
+'''
+
+# (raw axis, sign of gravity on it, what to do); raw driver axes, checked on
+# the phone (the board's mount matrix only matters to iio-sensor-proxy)
+STEPS = [
+    ('y', +1, 'Hold the phone upright', 'Portrait, top edge up, screen facing you.'),
+    ('y', -1, 'Turn it upside down', 'Portrait, top edge pointing down.'),
+    ('x', +1, 'Stand it on its left edge', 'Landscape, the left edge down.'),
+    ('x', -1, 'Stand it on its right edge', 'Landscape, the right edge down.'),
+    ('z', +1, 'Lay it flat, screen up', 'On a table, screen facing up.'),
+    ('z', -1, 'Lay it flat, screen down', 'On a table, screen facing down.'),
+]
+
+
+def find_device():
+    for name in glob.glob('/sys/bus/iio/devices/iio:device*/name'):
+        with open(name) as f:
+            if f.read().strip() == 'sh3001':
+                return os.path.dirname(name)
+    return None
+
+
+def rd(dev, attr):
+    with open(f'{dev}/{attr}') as f:
+        return int(f.read())
+
+
+def wr(dev, attr, val):
+    with open(f'{dev}/{attr}', 'w') as f:
+        f.write(f'{val}\n')
+
+
+def make_tone(path, tones):
+    # tones: [(hz, ms)], hz 0 is silence; 16-bit mono 48 khz with short fades
+    rate = 48000
+    frames = bytearray()
+    for hz, ms in tones:
+        n = rate * ms // 1000
+        fade = min(n // 2, rate // 200)
+        for i in range(n):
+            env = min(1.0, i / fade, (n - i) / fade) if fade else 1.0
+            s = 0.5 * env * math.sin(2 * math.pi * hz * i / rate) if hz else 0.0
+            frames += struct.pack('<h', int(s * 32767))
+    with wave.open(path, 'wb') as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+
+
+class Sounds:
+    def __init__(self):
+        d = os.environ.get('XDG_RUNTIME_DIR', '/tmp')
+        self.files = {}
+        for name, tones in {
+            'tick': [(880, 120)],
+            'done': [(1760, 350)],
+            'error': [(330, 150), (0, 80), (330, 150)],
+            'finished': [(1320, 150), (0, 60), (1760, 300)],
+        }.items():
+            path = os.path.join(d, f'jelly-calibration-{name}.wav')
+            make_tone(path, tones)
+            self.files[name] = path
+
+    def play(self, name):
+        try:
+            subprocess.Popen(['pw-play', self.files[name]],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+
+class RotationHold:
+    """Hold omamobile-autorotate through its lock file while we run."""
+
+    def __init__(self):
+        state = os.environ.get('XDG_STATE_HOME', os.path.expanduser('~/.local/state'))
+        self.path = os.path.join(state, 'omamobile', 'rotation-lock')
+        self.ours = False
+
+    def hold(self):
+        if not os.path.exists(self.path):
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            open(self.path, 'w').close()
+            self.ours = True
+
+    def release(self):
+        if self.ours and os.path.exists(self.path):
+            os.unlink(self.path)
+        self.ours = False
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='Sensor calibration')
+        self.set_default_size(400, 700)
+        self.dev = find_device()
+        self.sounds = Sounds()
+        self.rotation = RotationHold()
+        self.old_bias = None
+        self.step = 0
+        self.got = []          # mean raw vector per finished step
+        self.samples = []
+        self.ticks = 0
+        self.saved = False
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        self.page = Adw.StatusPage()
+        self.page.set_icon_name('find-location-symbolic')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      halign=Gtk.Align.CENTER)
+        self.progress = Gtk.Label()
+        self.progress.add_css_class('dim-label')
+        self.button = Gtk.Button()
+        self.button.add_css_class('pill')
+        self.button.add_css_class('suggested-action')
+        self.button.connect('clicked', self.on_button)
+        self.second = Gtk.Button(label='Start over')
+        self.second.add_css_class('pill')
+        self.second.connect('clicked', lambda *_: self.restart())
+        self.second.set_visible(False)
+        box.append(self.progress)
+        box.append(self.button)
+        box.append(self.second)
+        self.page.set_child(box)
+        view.set_content(self.page)
+        overlay = Gtk.Overlay(child=view)
+        self.frame = Gtk.Box(hexpand=True, vexpand=True, can_target=False)
+        self.frame.add_css_class('measuring-frame')
+        self.frame.set_visible(False)
+        overlay.add_overlay(self.frame)
+        self.set_content(overlay)
+        self.connect('close-request', self.on_close)
+        self.intro()
+
+    # screens
+
+    def intro(self):
+        if not self.dev:
+            self.page.set_title('No motion sensor')
+            self.page.set_description('The sh3001 driver is not loaded.')
+            self.button.set_visible(False)
+            return
+        self.page.set_title('Calibrate the motion sensor')
+        self.page.set_description(
+            'Six positions, about four seconds each. For each one, tap Measure '
+            'and hold the phone still (resting it against something is easiest). '
+            'It beeps while it measures and gives a higher beep when done.')
+        self.progress.set_label('')
+        self.mode = 'intro'
+        self.button.set_label('Begin')
+        self.button.set_sensitive(True)
+
+    def show_step(self, note=None):
+        axis, sign, title, desc = STEPS[self.step]
+        self.mode = 'step'
+        self.page.set_title(title)
+        self.page.set_description(desc if not note else f'{note}\n\n{desc}')
+        self.progress.set_label(f'Position {self.step + 1} of {len(STEPS)}')
+        self.button.set_label('Measure')
+        self.button.set_sensitive(True)
+
+    def show_result(self):
+        self.bias = []
+        lines = []
+        for i, a in enumerate(AXES):
+            up = self.got[[k for k, s in enumerate(STEPS) if s[0] == a and s[1] > 0][0]][i]
+            down = self.got[[k for k, s in enumerate(STEPS) if s[0] == a and s[1] < 0][0]][i]
+            gain = (up - down) / 2 / ONE_G
+            if gain < 0.7:
+                self.sounds.play('error')
+                self.page.set_title('That did not work')
+                self.page.set_description(
+                    f'The {a} axis never pointed clearly up and down. Start over and '
+                    'check each position.')
+                self.button.set_visible(False)
+                self.second.set_visible(True)
+                return
+            self.bias.append(round((up + down) / 2))
+            lines.append(f'{a}: {self.bias[-1] / ONE_G:+.2f} g')
+        self.sounds.play('finished')
+        self.mode = 'result'
+        self.page.set_title('Done')
+        self.page.set_description('Offsets found:\n' + '\n'.join(lines) +
+                                  '\n\nSave them to use them from now on.')
+        self.progress.set_label('')
+        self.button.set_label('Save')
+        self.button.set_sensitive(True)
+        self.second.set_visible(True)
+
+    # actions
+
+    def on_button(self, *_):
+        if self.mode == 'intro':
+            self.begin()
+        elif self.mode == 'step':
+            self.button.set_sensitive(False)
+            self.button.set_label('Hold still…')
+            GLib.timeout_add(WAIT_MS, self.start_measure)
+        elif self.mode == 'result':
+            self.save()
+        elif self.mode == 'saved':
+            self.close()
+
+    def begin(self):
+        try:
+            self.old_bias = [rd(self.dev, f'in_accel_{a}_calibbias') for a in AXES]
+            for a in AXES:
+                wr(self.dev, f'in_accel_{a}_calibbias', 0)
+        except OSError as e:
+            self.page.set_title('No access to the sensor')
+            self.page.set_description(f'{e}\n\nIs the user in the input group?')
+            self.button.set_visible(False)
+            return
+        self.rotation.hold()
+        self.step = 0
+        self.got = []
+        self.show_step()
+
+    def restart(self):
+        self.second.set_visible(False)
+        self.button.set_visible(True)
+        self.step = 0
+        self.got = []
+        self.show_step()
+
+    def start_measure(self):
+        self.samples = []
+        self.ticks = 0
+        self.frame.set_visible(True)
+        self.sounds.play('tick')
+        GLib.timeout_add(SAMPLE_MS, self.sample)
+        return False
+
+    def sample(self):
+        try:
+            self.samples.append([rd(self.dev, f'in_accel_{a}_raw') for a in AXES])
+        except OSError:
+            pass
+        n = len(self.samples)
+        per_s = 1000 // SAMPLE_MS
+        if n % per_s == 0 and n < MEASURE_S * per_s:
+            self.sounds.play('tick')
+        if n < MEASURE_S * per_s:
+            return True
+        self.finish_measure()
+        return False
+
+    def finish_measure(self):
+        self.frame.set_visible(False)
+        cols = list(zip(*self.samples))
+        mean = [statistics.mean(c) for c in cols]
+        sd = max(statistics.pstdev(c) for c in cols)
+        if sd > STILL_SD:
+            self.sounds.play('error')
+            self.show_step('The phone moved. Try again.')
+            return
+        if any(math.dist(mean, g) < NEW_POS for g in self.got):
+            self.sounds.play('error')
+            self.show_step('That looks like a position already measured. Try again.')
+            return
+        self.sounds.play('done')
+        self.got.append(mean)
+        self.step += 1
+        if self.step < len(STEPS):
+            self.show_step()
+        else:
+            self.rotation.release()
+            self.show_result()
+
+    def save(self):
+        try:
+            with open(BIAS_FILE, 'w') as f:
+                f.write(' '.join(str(b) for b in self.bias) + '\n')
+            for a, b in zip(AXES, self.bias):
+                wr(self.dev, f'in_accel_{a}_calibbias', b)
+        except OSError as e:
+            self.sounds.play('error')
+            self.page.set_description(f'Could not save: {e}')
+            return
+        self.saved = True
+        self.mode = 'saved'
+        self.page.set_title('Saved')
+        self.page.set_description('Auto-rotate now uses the new offsets.')
+        self.button.set_label('Close')
+        self.second.set_visible(False)
+
+    def on_close(self, *_):
+        self.rotation.release()
+        if self.old_bias is not None and not self.saved:
+            try:
+                for a, b in zip(AXES, self.old_bias):
+                    wr(self.dev, f'in_accel_{a}_calibbias', b)
+            except OSError:
+                pass
+        return False
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == '__main__':
+    sys.exit(App().run(sys.argv))
