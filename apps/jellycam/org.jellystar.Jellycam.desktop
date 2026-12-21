@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Jellycam
+GenericName=Camera
+Comment=Take photos with the Jelly Star cameras
+Exec=jellycam
+Icon=camera-photo
+Categories=Graphics;Photography;
+Keywords=camera;photo;picture;
+StartupNotify=true

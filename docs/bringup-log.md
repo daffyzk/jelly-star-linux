@@ -993,3 +993,14 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
   wmt_gps_lna_enable=0): no change. STP traffic chip->AP 560-800 B/s while navigating.
   Next: compare against stock Android on this phone (does GPS work there at all, and its
   mnld/dmesg sequence).
+- Autofocus works. The DW9800W only answers while the main sensor is
+  powered (it shares the sensor rails), so the s5kgm2 driver runs it: a
+  dummy i2c client at 0x0c, init 0x02=1, 0x02=0, 0x02=2, 0x06=0x40,
+  0x07=0x60 at stream start, V4L2_CID_FOCUS_ABSOLUTE 0-1023 writes
+  0x03/0x04, and the lens is walked back to 0 in steps of 64 before power
+  off (no click). jellycam does contrast AF on top (coarse/fine sweep,
+  tap to focus). A typical lock: position ~500 for a subject at ~20 cm.
+- jellycam: own camera app in C (apps/jellycam), raw V4L2 into GLES
+  shaders via dma-buf (R16 textures on Panfrost); the shutter is zero lag
+  at full resolution. Panfrost only imports 64-byte aligned pitches, so
+  jelly-cam now aligns bytesperline to 64 (front: 6592).

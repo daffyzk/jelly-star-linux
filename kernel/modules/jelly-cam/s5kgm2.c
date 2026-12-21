@@ -16,6 +16,13 @@
  * 0x0202 coarse integration time (lines), 0x0204 analogue gain
  * (32 = 1x), 0x0340 frame length (lines), 0x0342 line length (pclk),
  * 0x0600 test pattern.
+ *
+ * the lens actuator, a dongwoon dw9800w at 0x0c on the same bus, is powered
+ * from the sensor's rails (it only answers while the sensor is on), so this
+ * driver runs it too and offers V4L2_CID_FOCUS_ABSOLUTE on the sensor subdev.
+ * dw9800w registers: 0x00 id (0xf2), 0x02 control (1 shutdown, 0 standby,
+ * 2 active with ringing control), 0x03/0x04 10-bit position, 0x06 mode,
+ * 0x07 vcm frequency. init sequence from mediatek's gpl DW9800WAF.c.
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -123,12 +130,82 @@ struct s5kgm2 {
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *focus;
 	s64 link_freq_menu[1];
+
+	struct i2c_client *lens;	/* dw9800w, null if absent */
+	bool lens_ready;
 };
 
 static inline struct s5kgm2 *to_s5kgm2(struct v4l2_subdev *sd)
 {
 	return container_of(sd, struct s5kgm2, sd);
+}
+
+/* ------------------------------------------------------------------ lens */
+
+#define DW9800W_ADDR		0x0c
+#define DW9800W_ID		0xf2
+#define DW9800W_REG_ID		0x00
+#define DW9800W_REG_CONTROL	0x02
+#define DW9800W_REG_POS_MSB	0x03
+#define DW9800W_REG_POS_LSB	0x04
+#define DW9800W_REG_MODE	0x06
+#define DW9800W_REG_FREQ	0x07
+#define DW9800W_POS_MAX		1023
+#define DW9800W_PARK_STEP	64
+
+static int s5kgm2_lens_pos(struct s5kgm2 *s, int pos)
+{
+	int ret;
+
+	ret = i2c_smbus_write_byte_data(s->lens, DW9800W_REG_POS_MSB, (pos >> 8) & 3);
+	if (!ret)
+		ret = i2c_smbus_write_byte_data(s->lens, DW9800W_REG_POS_LSB, pos & 0xff);
+	return ret;
+}
+
+/* wake the actuator; called with the sensor powered */
+static void s5kgm2_lens_init(struct s5kgm2 *s)
+{
+	int ret;
+
+	s->lens_ready = false;
+	if (!s->lens)
+		return;
+	ret = i2c_smbus_write_byte_data(s->lens, DW9800W_REG_CONTROL, 0x01);
+	usleep_range(1000, 1500);
+	if (!ret)
+		ret = i2c_smbus_write_byte_data(s->lens, DW9800W_REG_CONTROL, 0x00);
+	usleep_range(1000, 1500);
+	if (!ret)
+		ret = i2c_smbus_write_byte_data(s->lens, DW9800W_REG_CONTROL, 0x02);
+	if (!ret)
+		ret = i2c_smbus_write_byte_data(s->lens, DW9800W_REG_MODE, 0x40);
+	if (!ret)
+		ret = i2c_smbus_write_byte_data(s->lens, DW9800W_REG_FREQ, 0x60);
+	if (ret) {
+		dev_warn_once(s->dev, "lens actuator init failed: %d\n", ret);
+		return;
+	}
+	s->lens_ready = true;
+}
+
+/* walk the lens back to rest before power goes, so it does not click */
+static void s5kgm2_lens_park(struct s5kgm2 *s)
+{
+	int pos = s->focus ? s->focus->val : 0;
+
+	if (!s->lens_ready)
+		return;
+	while (pos > 0) {
+		pos = max(pos - DW9800W_PARK_STEP, 0);
+		if (s5kgm2_lens_pos(s, pos))
+			break;
+		usleep_range(1000, 1500);
+	}
+	i2c_smbus_write_byte_data(s->lens, DW9800W_REG_CONTROL, 0x01);
+	s->lens_ready = false;
 }
 
 static u64 s5kgm2_scale(struct s5kgm2 *s, u64 ref)
@@ -174,6 +251,10 @@ static int s5kgm2_set_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_TEST_PATTERN:
 		cci_write(s->regmap, S5KGM2_REG_TEST_PATTERN, ctrl->val, &ret);
 		break;
+	case V4L2_CID_FOCUS_ABSOLUTE:
+		if (s->lens_ready)
+			ret = s5kgm2_lens_pos(s, ctrl->val);
+		break;
 	default:
 		ret = -EINVAL;
 	}
@@ -208,7 +289,7 @@ static int s5kgm2_init_controls(struct s5kgm2 *s)
 	struct v4l2_fwnode_device_properties props;
 	int ret;
 
-	v4l2_ctrl_handler_init(h, 10);
+	v4l2_ctrl_handler_init(h, 11);
 
 	s->pixel_rate = v4l2_ctrl_new_std(h, &s5kgm2_ctrl_ops, V4L2_CID_PIXEL_RATE,
 					  1, INT_MAX, 1, s5kgm2_scale(s, m->pixel_rate_ref));
@@ -232,6 +313,9 @@ static int s5kgm2_init_controls(struct s5kgm2 *s)
 	v4l2_ctrl_new_std_menu_items(h, &s5kgm2_ctrl_ops, V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(s5kgm2_test_pattern_menu) - 1, 0, 0,
 				     s5kgm2_test_pattern_menu);
+	if (s->lens)
+		s->focus = v4l2_ctrl_new_std(h, &s5kgm2_ctrl_ops, V4L2_CID_FOCUS_ABSOLUTE,
+					     0, DW9800W_POS_MAX, 1, 0);
 
 	ret = v4l2_fwnode_device_parse(s->dev, &props);
 	if (!ret)
@@ -350,6 +434,7 @@ static int s5kgm2_enable_streams(struct v4l2_subdev *sd, struct v4l2_subdev_stat
 		goto err;
 	}
 
+	s5kgm2_lens_init(s);
 	ret = __v4l2_ctrl_handler_setup(&s->ctrls);
 	if (ret)
 		goto err;
@@ -371,6 +456,7 @@ static int s5kgm2_disable_streams(struct v4l2_subdev *sd, struct v4l2_subdev_sta
 	int ret;
 
 	ret = cci_write(s->regmap, S5KGM2_REG_MODE_SELECT, S5KGM2_MODE_STANDBY, NULL);
+	s5kgm2_lens_park(s);
 	/* let the current frame finish before power can go */
 	msleep(40);
 	pm_runtime_put_autosuspend(s->dev);
@@ -511,6 +597,19 @@ static int s5kgm2_probe(struct i2c_client *client)
 		goto err_power;
 	}
 
+	/* the lens actuator is optional: look for it while the rails are up */
+	s->lens = i2c_new_dummy_device(client->adapter, DW9800W_ADDR);
+	if (IS_ERR(s->lens)) {
+		s->lens = NULL;
+	} else {
+		ret = i2c_smbus_read_byte_data(s->lens, DW9800W_REG_ID);
+		if (ret != DW9800W_ID) {
+			dev_info(dev, "no dw9800w lens actuator (id %d)\n", ret);
+			i2c_unregister_device(s->lens);
+			s->lens = NULL;
+		}
+	}
+
 	ret = s5kgm2_init_controls(s);
 	if (ret)
 		goto err_power;
@@ -537,7 +636,8 @@ static int s5kgm2_probe(struct i2c_client *client)
 	pm_runtime_idle(dev);
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
-	dev_info(dev, "s5kgm2, mclk %u Hz, link %lld Hz\n", s->mclk_rate, s->link_freq_menu[0]);
+	dev_info(dev, "s5kgm2, mclk %u Hz, link %lld Hz%s\n", s->mclk_rate,
+		 s->link_freq_menu[0], s->lens ? ", dw9800w lens" : "");
 	return 0;
 
 err_pm:
@@ -548,6 +648,7 @@ err_entity:
 	media_entity_cleanup(&s->sd.entity);
 err_ctrls:
 	v4l2_ctrl_handler_free(&s->ctrls);
+	i2c_unregister_device(s->lens);
 err_power:
 	s5kgm2_power_off(dev);
 	return ret;
@@ -562,6 +663,7 @@ static void s5kgm2_remove(struct i2c_client *client)
 	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(&s->ctrls);
+	i2c_unregister_device(s->lens);
 	pm_runtime_disable(&client->dev);
 	if (!pm_runtime_status_suspended(&client->dev)) {
 		s5kgm2_power_off(&client->dev);

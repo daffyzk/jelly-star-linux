@@ -241,7 +241,8 @@ static void jcam_fill_fmt(struct v4l2_pix_format *pix)
 	pix->width = clamp_t(u32, ALIGN(pix->width, 2), JCAM_MIN_W, JCAM_MAX_W);
 	pix->height = clamp_t(u32, ALIGN(pix->height, 2), JCAM_MIN_H, JCAM_MAX_H);
 	pix->field = V4L2_FIELD_NONE;
-	pix->bytesperline = ALIGN(pix->width * jcam_find_fourcc(pix->pixelformat)->bpp, 16);
+	/* 64-byte rows: the gpu (panfrost) only imports dma-bufs with 64-byte aligned pitches */
+	pix->bytesperline = ALIGN(pix->width * jcam_find_fourcc(pix->pixelformat)->bpp, 64);
 	pix->sizeimage = pix->bytesperline * pix->height;
 	pix->colorspace = V4L2_COLORSPACE_RAW;
 	pix->xfer_func = V4L2_XFER_FUNC_NONE;
