@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-/* jellycam window: live preview, shutter, camera switch, last photo */
+/* jellycam window: live preview, photo and video, settings, camera switch, last capture */
 #include "jellycam.h"
 
 #include <glib-unix.h>
+#include <signal.h>
 #include <gtk/gtk.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,14 +11,15 @@
 
 struct app {
 	GtkApplication *gapp;
-	GtkWidget *win, *area, *thumb, *thumb_pic, *info, *msg;
+	GtkWidget *win, *stack, *area, *thumb, *thumb_pic, *info, *msg, *timer;
+	GtkWidget *shutter, *switch_btn, *settings_btn, *photo_btn, *video_btn;
+	struct jc_settings set;
 	struct jc_cam cam;
 	struct jc_gl gl;
 	struct jc_ctrl ctrl;
 	struct jc_proc proc;
 	struct jc_af af;
 	int vw, vh;		/* last drawn window size, pixels */
-	int which;		/* index into jc_sensors */
 	guint fd_src;
 	bool gl_ok, running, photo_wanted, debug;
 	bool power_down, volume_down;	/* hardware keys held */
@@ -28,7 +30,22 @@ struct app {
 	gint64 fps_t0;
 	unsigned fps_n;
 	float fps;
+
+	/* video */
+	struct jc_rec *rec;
+	uint8_t *nv12;
+	gint64 rec_t0;
+	guint timer_src, msg_src;
+	bool finishing;		/* a recording is being written out */
+	double t_video, t_render;	/* debug: summed milliseconds over the last 30 frames */
+	unsigned t_n;
+	bool close_after;	/* close the window once it is */
 };
+
+static bool video_mode(const struct app *a)
+{
+	return a->set.mode == 1;
+}
 
 static gboolean on_frame(gint fd, GIOCondition cond, gpointer data)
 {
@@ -39,8 +56,9 @@ static gboolean on_frame(gint fd, GIOCondition cond, gpointer data)
 	if (jc_cam_dequeue(&a->cam)) {
 		gtk_gl_area_queue_render(GTK_GL_AREA(a->area));
 		if (a->debug && a->cam.frames % 8 == 0) {
-			g_autofree char *t = g_strdup_printf("%s %.1f fps  %s  af %d@%d", a->cam.s->name,
-							     a->fps, a->ctrl.info, a->af.state, a->af.pos);
+			g_autofree char *t = g_strdup_printf(
+				"%s %ux%u %.1f/%.1f fps  %s  af %d@%d", a->cam.s->name, a->cam.s->width,
+				a->cam.s->height, a->fps, a->cam.fps, a->ctrl.info, a->af.state, a->af.pos);
 
 			gtk_label_set_text(GTK_LABEL(a->info), t);
 		}
@@ -48,10 +66,25 @@ static gboolean on_frame(gint fd, GIOCondition cond, gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
-static void show_msg(struct app *a, const char *text)
+static gboolean hide_msg(gpointer data)
 {
+	struct app *a = data;
+
+	gtk_widget_set_visible(a->msg, FALSE);
+	a->msg_src = 0;
+	return G_SOURCE_REMOVE;
+}
+
+/* a message over the preview; seconds 0 keeps it until the next one */
+static void show_msg(struct app *a, const char *text, unsigned seconds)
+{
+	if (a->msg_src)
+		g_source_remove(a->msg_src);
+	a->msg_src = 0;
 	gtk_label_set_text(GTK_LABEL(a->msg), text ? text : "");
 	gtk_widget_set_visible(a->msg, text != NULL);
+	if (text && seconds)
+		a->msg_src = g_timeout_add_seconds(seconds, hide_msg, a);
 }
 
 static void stop_camera(struct app *a)
@@ -61,34 +94,61 @@ static void stop_camera(struct app *a)
 	g_source_remove(a->fd_src);
 	a->fd_src = 0;
 	gtk_gl_area_make_current(GTK_GL_AREA(a->area));
+	jc_gl_video_release(&a->gl);
 	jc_gl_release(&a->gl);
 	jc_cam_close(&a->cam);
+	g_clear_pointer(&a->nv12, g_free);
 	a->running = false;
 }
 
 static void start_camera(struct app *a)
 {
-	const struct jc_sensor *s = &jc_sensors[a->which];
+	const struct jc_sensor *s = &jc_sensors[a->set.camera];
+	struct jc_mode m = s->photo;
+	double fps = 0;
 
 	if (!a->gl_ok)
 		return;
-	if (jc_cam_open(&a->cam, s) < 0) {
-		show_msg(a, "Camera unavailable: another app may be using it.");
+	if (video_mode(a)) {
+		m = a->set.video_aspect ? s->video43 : s->video169;
+		fps = a->set.video_fps;
+	}
+	if (jc_cam_open(&a->cam, s, m, fps) < 0) {
+		show_msg(a, "Camera unavailable: another app may be using it.", 0);
 		return;
 	}
 	gtk_gl_area_make_current(GTK_GL_AREA(a->area));
 	if (jc_gl_import(&a->gl, &a->cam) < 0) {
 		jc_cam_close(&a->cam);
-		show_msg(a, "Could not hand camera frames to the GPU.");
+		show_msg(a, "Could not hand camera frames to the GPU.", 0);
 		return;
 	}
+	if (video_mode(a)) {
+		int w, h;
+
+		jc_video_size(&a->set, &w, &h);
+		jc_cam_set_crop(&a->cam, jc_video_aspect(&a->set));
+		if (jc_gl_video_setup(&a->gl, w, h) < 0)
+			show_msg(a, "Video setup failed on the GPU.", 4);
+		else
+			a->nv12 = g_malloc((size_t)w * h * 3 / 2);
+	} else {
+		jc_cam_set_crop(&a->cam, jc_photo_aspect(&a->set));
+	}
 	jc_ctrl_reset(&a->ctrl, &a->cam);
+	jc_ctrl_settings(&a->ctrl, &a->set);
 	jc_ctrl_apply(&a->ctrl, &a->cam);
 	jc_af_reset(&a->af, &a->cam);
 	memcpy(a->proc.ccm, s->ccm, sizeof(a->proc.ccm));
 	a->fd_src = g_unix_fd_add(a->cam.fd, G_IO_IN, on_frame, a);
 	a->running = true;
-	show_msg(a, NULL);
+	show_msg(a, NULL, 0);
+}
+
+static void restart_camera(struct app *a)
+{
+	stop_camera(a);
+	start_camera(a);
 }
 
 static void saved(const char *path, void *thumb, int tw, int th, void *user)
@@ -138,10 +198,12 @@ static void focus_marker(struct app *a)
 static gboolean render(GtkGLArea *area, GdkGLContext *ctx, gpointer data)
 {
 	struct app *a = data;
+	gint64 t_start = g_get_monotonic_time();
 	int scale = gtk_widget_get_scale_factor(GTK_WIDGET(area));
 	int vw = gtk_widget_get_width(GTK_WIDGET(area)) * scale;
 	int vh = gtk_widget_get_height(GTK_WIDGET(area)) * scale;
 	int previous = -1;
+	bool fresh = false;
 
 	(void)ctx;
 	if (!a->running || (a->cam.pending < 0 && a->cam.shown < 0)) {
@@ -153,6 +215,7 @@ static gboolean render(GtkGLArea *area, GdkGLContext *ctx, gpointer data)
 		previous = a->cam.shown;
 		a->cam.shown = a->cam.pending;
 		a->cam.pending = -1;
+		fresh = true;
 
 		/* exposure and white balance hold still while the lens sweeps */
 		if (!jc_af_scanning(&a->af)) {
@@ -184,21 +247,37 @@ static gboolean render(GtkGLArea *area, GdkGLContext *ctx, gpointer data)
 	a->vh = vh;
 	focus_marker(a);
 
+	/* video: every new frame, with its capture time */
+	if (fresh && a->rec && a->nv12) {
+		gint64 t = g_get_monotonic_time();
+		int64_t ts;
+
+		if (jc_gl_video_frame(&a->gl, &a->cam, a->cam.shown, &a->proc,
+				      a->cam.ts[a->cam.shown], a->nv12, &ts))
+			jc_rec_frame(a->rec, a->nv12, ts);
+		a->t_video += (g_get_monotonic_time() - t) / 1000.0;
+	}
+
 	/* the shutter takes the frame that is on screen: no mode switch, no waiting */
 	if (a->photo_wanted) {
 		int w, h;
-		uint8_t *rgba = jc_gl_photo(&a->gl, &a->cam, a->cam.shown, &a->proc, &w, &h);
+		uint8_t *rgba = jc_gl_photo(&a->gl, &a->cam, a->cam.shown, &a->proc,
+					    a->set.photo_size ? 0.5f : 1.0f, &w, &h);
 
 		a->photo_wanted = false;
 		if (rgba) {
 			a->saving++;
-			jc_save_async(rgba, w, h, saved, a);
+			jc_save_async(rgba, w, h, a->set.photo_quality, saved, a);
 		}
 		a->proc.flash = 1.0f;
 	}
 
 	gtk_gl_area_attach_buffers(area);
-	jc_gl_preview(&a->gl, &a->cam, a->cam.shown, &a->proc, vw, vh);
+	/* while recording the video picture is already made: show that */
+	if (a->rec && a->nv12)
+		jc_gl_preview_video(&a->gl, &a->cam, &a->proc, vw, vh);
+	else
+		jc_gl_preview(&a->gl, &a->cam, a->cam.shown, &a->proc, vw, vh);
 	if (a->proc.flash > 0) {
 		a->proc.flash = a->proc.flash > 0.25f ? a->proc.flash - 0.25f : 0;
 		gtk_gl_area_queue_render(area);
@@ -208,6 +287,15 @@ static gboolean render(GtkGLArea *area, GdkGLContext *ctx, gpointer data)
 	glFinish();
 	if (previous >= 0 && previous != a->cam.shown)
 		jc_cam_requeue(&a->cam, previous);
+	if (fresh && a->debug) {
+		a->t_render += (g_get_monotonic_time() - t_start) / 1000.0;
+		if (++a->t_n == 30) {
+			fprintf(stderr, "frame: render %.1f ms (video %.1f ms), %.1f fps\n",
+				a->t_render / 30, a->t_video / 30, a->fps);
+			a->t_render = a->t_video = 0;
+			a->t_n = 0;
+		}
+	}
 	return TRUE;
 }
 
@@ -218,12 +306,12 @@ static void realize(GtkWidget *w, gpointer data)
 
 	gtk_gl_area_make_current(area);
 	if (gtk_gl_area_get_error(area)) {
-		show_msg(a, "No OpenGL ES 3 context.");
+		show_msg(a, "No OpenGL ES 3 context.", 0);
 		return;
 	}
 	a->gl_ok = jc_gl_init(&a->gl) == 0;
 	if (!a->gl_ok) {
-		show_msg(a, "Shader setup failed.");
+		show_msg(a, "Shader setup failed.", 0);
 		return;
 	}
 	start_camera(a);
@@ -235,12 +323,100 @@ static void unrealize(GtkWidget *w, gpointer data)
 	stop_camera(data);
 }
 
+/* ------------------------------------------------------------------ video */
+
+static void set_busy(struct app *a, bool busy)
+{
+	gtk_widget_set_sensitive(a->switch_btn, !busy);
+	gtk_widget_set_sensitive(a->settings_btn, !busy);
+	gtk_widget_set_sensitive(a->photo_btn, !busy);
+	gtk_widget_set_sensitive(a->video_btn, !busy);
+}
+
+static gboolean tick(gpointer data)
+{
+	struct app *a = data;
+	int s = (int)((g_get_monotonic_time() - a->rec_t0) / 1000000);
+	g_autofree char *t = g_strdup_printf("%02d:%02d", s / 60, s % 60);
+
+	gtk_label_set_text(GTK_LABEL(a->timer), t);
+	return G_SOURCE_CONTINUE;
+}
+
+static void rec_done(const char *path, void *user)
+{
+	struct app *a = user;
+	g_autofree char *base = path ? g_path_get_basename(path) : NULL;
+	g_autofree char *m = path ? g_strdup_printf("Saved %s", base) : g_strdup("Nothing recorded");
+
+	if (path) {
+		g_free(a->last_path);
+		a->last_path = g_strdup(path);
+	}
+	a->finishing = false;
+	set_busy(a, false);
+	gtk_widget_remove_css_class(a->shutter, "finishing");
+	show_msg(a, m, 3);
+	if (a->close_after)
+		gtk_window_destroy(GTK_WINDOW(a->win));
+}
+
+static void rec_stop(struct app *a)
+{
+	if (!a->rec)
+		return;
+	jc_rec_stop(a->rec, rec_done, a);
+	a->rec = NULL;
+	a->finishing = true;
+	if (a->timer_src)
+		g_source_remove(a->timer_src);
+	a->timer_src = 0;
+	gtk_widget_set_visible(a->timer, FALSE);
+	gtk_widget_remove_css_class(a->shutter, "recording");
+	gtk_widget_add_css_class(a->shutter, "finishing");
+}
+
+static void rec_start(struct app *a)
+{
+	g_autofree char *err = NULL;
+	int w, h;
+
+	if (!a->running || !a->nv12 || a->finishing)
+		return;
+	jc_video_size(&a->set, &w, &h);
+	gtk_gl_area_make_current(GTK_GL_AREA(a->area));
+	jc_gl_video_reset(&a->gl);
+	a->rec = jc_rec_start(w, h, a->cam.fps, a->set.video_quality, a->set.audio,
+			      a->set.audio_separate, &err);
+	if (err)
+		show_msg(a, err, 4);
+	if (!a->rec)
+		return;
+	a->rec_t0 = g_get_monotonic_time();
+	gtk_label_set_text(GTK_LABEL(a->timer), "00:00");
+	gtk_widget_set_visible(a->timer, TRUE);
+	a->timer_src = g_timeout_add(500, tick, a);
+	gtk_widget_add_css_class(a->shutter, "recording");
+	set_busy(a, true);
+}
+
+/* ------------------------------------------------------------------ controls */
+
 static void shutter(GtkButton *b, gpointer data)
 {
 	struct app *a = data;
 
 	(void)b;
-	if (a->running && a->saving < 3) {
+	if (!a->running)
+		return;
+	if (video_mode(a)) {
+		if (a->rec)
+			rec_stop(a);
+		else
+			rec_start(a);
+		return;
+	}
+	if (a->saving < 3) {
 		a->photo_wanted = true;
 		gtk_gl_area_queue_render(GTK_GL_AREA(a->area));
 	}
@@ -281,9 +457,34 @@ static void switch_camera(GtkButton *b, gpointer data)
 	struct app *a = data;
 
 	(void)b;
-	stop_camera(a);
-	a->which ^= 1;
-	start_camera(a);
+	if (a->rec || a->finishing)
+		return;
+	a->set.camera ^= 1;
+	jc_settings_save(&a->set);
+	restart_camera(a);
+}
+
+static void update_mode_buttons(struct app *a)
+{
+	gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->photo_btn), !video_mode(a));
+	gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->video_btn), video_mode(a));
+	if (video_mode(a))
+		gtk_widget_add_css_class(a->shutter, "video");
+	else
+		gtk_widget_remove_css_class(a->shutter, "video");
+}
+
+static void mode_toggled(GtkToggleButton *b, gpointer data)
+{
+	struct app *a = data;
+	int mode = GTK_WIDGET(b) == a->video_btn ? 1 : 0;
+
+	if (!gtk_toggle_button_get_active(b) || a->set.mode == mode || a->rec || a->finishing)
+		return;
+	a->set.mode = mode;
+	jc_settings_save(&a->set);
+	update_mode_buttons(a);
+	restart_camera(a);
 }
 
 static void open_gallery(GtkButton *b, gpointer data)
@@ -338,7 +539,7 @@ static gboolean key(GtkEventControllerKey *k, guint keyval, guint code, GdkModif
 				omamobile_keys("volume-down");
 			a->power_chord = true;
 		}
-		/* one photo per press, however long the key is held */
+		/* one photo (or recording start or stop) per press, however long it is held */
 		else if (!a->volume_down)
 			shutter(NULL, data);
 		a->volume_down = true;
@@ -372,24 +573,271 @@ static void key_up(GtkEventControllerKey *k, guint keyval, guint code, GdkModifi
 	}
 }
 
+/* debug and scripting: SIGUSR1 presses the shutter */
+static gboolean on_usr1(gpointer data)
+{
+	shutter(NULL, data);
+	return G_SOURCE_CONTINUE;
+}
+
+/* closing while recording: finish the file first */
+static gboolean close_request(GtkWindow *w, gpointer data)
+{
+	struct app *a = data;
+
+	(void)w;
+	if (a->rec || a->finishing) {
+		a->close_after = true;
+		rec_stop(a);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+/* ------------------------------------------------------------------ settings page */
+
+enum apply { APPLY_NONE, APPLY_EXPOSURE, APPLY_PHOTO_CROP, APPLY_VIDEO };
+
+struct choice {
+	struct app *a;
+	int *ifield;
+	double *dfield;
+	bool *bfield;
+	const int *ivals;
+	const double *dvals;
+	enum apply apply;
+};
+
+static void apply_setting(struct app *a, enum apply what)
+{
+	jc_settings_save(&a->set);
+	switch (what) {
+	case APPLY_EXPOSURE:
+		jc_ctrl_settings(&a->ctrl, &a->set);
+		break;
+	case APPLY_PHOTO_CROP:
+		if (a->running && !video_mode(a))
+			jc_cam_set_crop(&a->cam, jc_photo_aspect(&a->set));
+		break;
+	case APPLY_VIDEO:
+		if (a->running && video_mode(a))
+			restart_camera(a);
+		break;
+	default:
+		break;
+	}
+}
+
+static void choice_changed(GObject *obj, GParamSpec *ps, gpointer data)
+{
+	struct choice *c = data;
+	unsigned i = gtk_drop_down_get_selected(GTK_DROP_DOWN(obj));
+
+	(void)ps;
+	if (c->ifield)
+		*c->ifield = c->ivals[i];
+	else
+		*c->dfield = c->dvals[i];
+	apply_setting(c->a, c->apply);
+}
+
+static void toggle_changed(GObject *obj, GParamSpec *ps, gpointer data)
+{
+	struct choice *c = data;
+
+	(void)ps;
+	*c->bfield = gtk_switch_get_active(GTK_SWITCH(obj));
+	apply_setting(c->a, c->apply);
+}
+
+static void free_choice(gpointer data, GClosure *closure)
+{
+	(void)closure;
+	g_free(data);
+}
+
+static void add_row(GtkWidget *box, const char *title, GtkWidget *control)
+{
+	GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+	GtkWidget *l = gtk_label_new(title);
+
+	gtk_widget_add_css_class(row, "row");
+	gtk_label_set_xalign(GTK_LABEL(l), 0);
+	gtk_widget_set_hexpand(l, TRUE);
+	gtk_widget_set_valign(control, GTK_ALIGN_CENTER);
+	gtk_box_append(GTK_BOX(row), l);
+	gtk_box_append(GTK_BOX(row), control);
+	gtk_box_append(GTK_BOX(box), row);
+}
+
+static void add_choice(struct app *a, GtkWidget *box, const char *title, const char *const *labels,
+		       const int *ivals, const double *dvals, int *ifield, double *dfield,
+		       enum apply apply)
+{
+	struct choice *c = g_new0(struct choice, 1);
+	GtkWidget *dd = gtk_drop_down_new_from_strings(labels);
+	unsigned sel = 0;
+
+	c->a = a;
+	c->ifield = ifield;
+	c->dfield = dfield;
+	c->ivals = ivals;
+	c->dvals = dvals;
+	c->apply = apply;
+	for (unsigned i = 0; labels[i]; i++)
+		if ((ifield && ivals[i] == *ifield) || (dfield && dvals[i] == *dfield))
+			sel = i;
+	gtk_drop_down_set_selected(GTK_DROP_DOWN(dd), sel);
+	g_signal_connect_data(dd, "notify::selected", G_CALLBACK(choice_changed), c, free_choice, 0);
+	add_row(box, title, dd);
+}
+
+static void add_toggle(struct app *a, GtkWidget *box, const char *title, bool *field,
+		       enum apply apply)
+{
+	struct choice *c = g_new0(struct choice, 1);
+	GtkWidget *sw = gtk_switch_new();
+
+	c->a = a;
+	c->bfield = field;
+	c->apply = apply;
+	gtk_switch_set_active(GTK_SWITCH(sw), *field);
+	g_signal_connect_data(sw, "notify::active", G_CALLBACK(toggle_changed), c, free_choice, 0);
+	add_row(box, title, sw);
+}
+
+static void add_heading(GtkWidget *box, const char *text)
+{
+	GtkWidget *l = gtk_label_new(text);
+
+	gtk_widget_add_css_class(l, "heading");
+	gtk_label_set_xalign(GTK_LABEL(l), 0);
+	gtk_box_append(GTK_BOX(box), l);
+}
+
+static void show_settings(GtkButton *b, gpointer data)
+{
+	struct app *a = data;
+
+	(void)b;
+	gtk_stack_set_visible_child_name(GTK_STACK(a->stack), "settings");
+}
+
+static void hide_settings(GtkButton *b, gpointer data)
+{
+	struct app *a = data;
+
+	(void)b;
+	gtk_stack_set_visible_child_name(GTK_STACK(a->stack), "camera");
+}
+
+static GtkWidget *settings_page(struct app *a)
+{
+	static const char *const aspect_p[] = { "4:3", "16:9", "1:1", NULL };
+	static const int aspect_p_v[] = { 0, 1, 2 };
+	static const char *const size[] = { "Full", "Half", NULL };
+	static const int size_v[] = { 0, 1 };
+	static const char *const jq[] = { "Standard", "High", "Maximum", NULL };
+	static const int jq_v[] = { 85, 92, 98 };
+	static const char *const wb[] = { "Auto", "Daylight", "Cloudy", "Tungsten", "Fluorescent",
+					  NULL };
+	static const int wb_v[] = { JC_WB_AUTO, JC_WB_DAYLIGHT, JC_WB_CLOUDY, JC_WB_TUNGSTEN,
+				    JC_WB_FLUORESCENT };
+	static const char *const iso[] = { "Auto", "100", "200", "400", "800", "1600", "3200", NULL };
+	static const int iso_v[] = { 0, 100, 200, 400, 800, 1600, 3200 };
+	static const char *const sh[] = { "Auto", "1/2000", "1/1000", "1/500", "1/250", "1/125",
+					  "1/60", "1/30", NULL };
+	static const int sh_v[] = { 0, 2000, 1000, 500, 250, 125, 60, 30 };
+	static const char *const ev[] = { "-2", "-1.5", "-1", "-0.5", "0", "+0.5", "+1", "+1.5", "+2",
+					  NULL };
+	static const double ev_v[] = { -2, -1.5, -1, -0.5, 0, 0.5, 1, 1.5, 2 };
+	static const char *const res[] = { "1080p", "720p", NULL };
+	static const int res_v[] = { 1080, 720 };
+	static const char *const fps[] = { "24", "30", "60 (720p)", NULL };
+	static const int fps_v[] = { 24, 30, 60 };
+	static const char *const aspect_v[] = { "16:9", "4:3", NULL };
+	static const int aspect_v_v[] = { 0, 1 };
+	static const char *const vq[] = { "Standard", "High", NULL };
+	static const int vq_v[] = { 0, 1 };
+	GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	GtkWidget *top = gtk_center_box_new();
+	GtkWidget *done = gtk_button_new_with_label("Done");
+	GtkWidget *title = gtk_label_new("Settings");
+	GtkWidget *scroll = gtk_scrolled_window_new();
+	GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+
+	gtk_widget_add_css_class(page, "settings");
+	gtk_widget_add_css_class(top, "top");
+	gtk_widget_add_css_class(title, "title");
+	g_signal_connect(done, "clicked", G_CALLBACK(hide_settings), a);
+	gtk_center_box_set_center_widget(GTK_CENTER_BOX(top), title);
+	gtk_center_box_set_end_widget(GTK_CENTER_BOX(top), done);
+	gtk_box_append(GTK_BOX(page), top);
+
+	add_heading(box, "Photo");
+	add_choice(a, box, "Aspect ratio", aspect_p, aspect_p_v, NULL, &a->set.photo_aspect, NULL,
+		   APPLY_PHOTO_CROP);
+	add_choice(a, box, "Resolution", size, size_v, NULL, &a->set.photo_size, NULL, APPLY_NONE);
+	add_choice(a, box, "JPEG quality", jq, jq_v, NULL, &a->set.photo_quality, NULL, APPLY_NONE);
+
+	add_heading(box, "Exposure (photo and video)");
+	add_choice(a, box, "White balance", wb, wb_v, NULL, &a->set.wb, NULL, APPLY_EXPOSURE);
+	add_choice(a, box, "ISO", iso, iso_v, NULL, &a->set.iso, NULL, APPLY_EXPOSURE);
+	add_choice(a, box, "Shutter", sh, sh_v, NULL, &a->set.shutter, NULL, APPLY_EXPOSURE);
+	add_choice(a, box, "Exposure (EV)", ev, NULL, ev_v, NULL, &a->set.ev, APPLY_EXPOSURE);
+
+	add_heading(box, "Video");
+	add_choice(a, box, "Resolution", res, res_v, NULL, &a->set.video_res, NULL, APPLY_VIDEO);
+	add_choice(a, box, "Frame rate", fps, fps_v, NULL, &a->set.video_fps, NULL, APPLY_VIDEO);
+	add_choice(a, box, "Aspect ratio", aspect_v, aspect_v_v, NULL, &a->set.video_aspect, NULL,
+		   APPLY_VIDEO);
+	add_choice(a, box, "Quality", vq, vq_v, NULL, &a->set.video_quality, NULL, APPLY_NONE);
+	add_toggle(a, box, "Record sound", &a->set.audio, APPLY_NONE);
+	add_toggle(a, box, "Sound in a separate file", &a->set.audio_separate, APPLY_NONE);
+
+	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), box);
+	gtk_widget_set_vexpand(scroll, TRUE);
+	gtk_box_append(GTK_BOX(page), scroll);
+	return page;
+}
+
+/* ------------------------------------------------------------------ window */
+
 static const char css[] =
 	"window.jellycam { background: black; }\n"
 	".shutter { min-width: 72px; min-height: 72px; border-radius: 50%;"
 	" background: white; border: 5px solid #888; padding: 0; }\n"
 	".shutter:active { background: #ccc; }\n"
+	".shutter.video { background: #e0302a; border-color: #ddd; }\n"
+	".shutter.video.recording { border-radius: 30%; border: 18px solid #222; }\n"
+	".shutter.video.finishing { background: #777; }\n"
 	".round { min-width: 52px; min-height: 52px; border-radius: 50%;"
 	" background: rgba(255,255,255,0.15); color: white; padding: 0; }\n"
-	".bar { padding: 18px 24px 28px 24px; }\n"
+	".bar { padding: 10px 24px 28px 24px; }\n"
+	".modes { margin-top: 6px; }\n"
+	".modes button { background: none; color: #aaa; border: none; box-shadow: none;"
+	" font-weight: bold; padding: 4px 14px; }\n"
+	".modes button:checked { color: #ffd23a; }\n"
+	".gear { margin: 10px; }\n"
+	".timer { color: white; background: rgba(224,48,42,0.85); border-radius: 6px;"
+	" padding: 2px 10px; margin-top: 14px; font-weight: bold; font-family: monospace; }\n"
 	".info { color: #0f0; font-family: monospace; font-size: 9px;"
 	" background: rgba(0,0,0,0.5); padding: 2px 4px; }\n"
-	".msg { color: white; font-size: 15px; }\n";
+	".msg { color: white; font-size: 15px; background: rgba(0,0,0,0.6); border-radius: 8px;"
+	" padding: 8px 12px; }\n"
+	".settings { background: #111; color: white; }\n"
+	".settings .top { padding: 10px 12px; border-bottom: 1px solid #333; }\n"
+	".settings .title { font-weight: bold; font-size: 17px; }\n"
+	".settings .heading { color: #ffd23a; font-weight: bold; padding: 18px 16px 6px 16px; }\n"
+	".settings .row { padding: 6px 16px; min-height: 44px; }\n";
 
 static void activate(GtkApplication *gapp, gpointer data)
 {
 	struct app *a = data;
-	GtkWidget *overlay, *bar, *shut, *sw;
+	GtkWidget *overlay, *bottom, *bar, *modes, *top;
 	GtkCssProvider *p = gtk_css_provider_new();
 	GtkEventController *kc;
+	GtkGesture *tap;
 
 	if (a->win) {
 		gtk_window_present(GTK_WINDOW(a->win));
@@ -403,6 +851,7 @@ static void activate(GtkApplication *gapp, gpointer data)
 	gtk_window_set_title(GTK_WINDOW(a->win), "Camera");
 	gtk_widget_add_css_class(a->win, "jellycam");
 	gtk_window_set_default_size(GTK_WINDOW(a->win), 480, 854);
+	g_signal_connect(a->win, "close-request", G_CALLBACK(close_request), a);
 
 	overlay = gtk_overlay_new();
 	a->area = gtk_gl_area_new();
@@ -413,16 +862,40 @@ static void activate(GtkApplication *gapp, gpointer data)
 	g_signal_connect(a->area, "unrealize", G_CALLBACK(unrealize), a);
 	g_signal_connect(a->area, "render", G_CALLBACK(render), a);
 	gtk_overlay_set_child(GTK_OVERLAY(overlay), a->area);
-	{
-		GtkGesture *tap = gtk_gesture_click_new();
+	tap = gtk_gesture_click_new();
+	g_signal_connect(tap, "pressed", G_CALLBACK(tapped), a);
+	gtk_widget_add_controller(a->area, GTK_EVENT_CONTROLLER(tap));
 
-		g_signal_connect(tap, "pressed", G_CALLBACK(tapped), a);
-		gtk_widget_add_controller(a->area, GTK_EVENT_CONTROLLER(tap));
-	}
+	/* top: recording timer, settings */
+	top = gtk_center_box_new();
+	gtk_widget_set_valign(top, GTK_ALIGN_START);
+	a->settings_btn = gtk_button_new_from_icon_name("emblem-system-symbolic");
+	gtk_widget_add_css_class(a->settings_btn, "round");
+	gtk_widget_add_css_class(a->settings_btn, "gear");
+	g_signal_connect(a->settings_btn, "clicked", G_CALLBACK(show_settings), a);
+	a->timer = gtk_label_new("00:00");
+	gtk_widget_add_css_class(a->timer, "timer");
+	gtk_widget_set_visible(a->timer, FALSE);
+	gtk_widget_set_valign(a->timer, GTK_ALIGN_START);
+	gtk_center_box_set_center_widget(GTK_CENTER_BOX(top), a->timer);
+	gtk_center_box_set_end_widget(GTK_CENTER_BOX(top), a->settings_btn);
+	gtk_overlay_add_overlay(GTK_OVERLAY(overlay), top);
+
+	/* bottom: photo / video, then gallery, shutter, camera switch */
+	bottom = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	gtk_widget_set_valign(bottom, GTK_ALIGN_END);
+	modes = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_widget_add_css_class(modes, "modes");
+	gtk_widget_set_halign(modes, GTK_ALIGN_CENTER);
+	a->photo_btn = gtk_toggle_button_new_with_label("PHOTO");
+	a->video_btn = gtk_toggle_button_new_with_label("VIDEO");
+	gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(a->video_btn), GTK_TOGGLE_BUTTON(a->photo_btn));
+	gtk_box_append(GTK_BOX(modes), a->photo_btn);
+	gtk_box_append(GTK_BOX(modes), a->video_btn);
+	gtk_box_append(GTK_BOX(bottom), modes);
 
 	bar = gtk_center_box_new();
 	gtk_widget_add_css_class(bar, "bar");
-	gtk_widget_set_valign(bar, GTK_ALIGN_END);
 
 	a->thumb = gtk_button_new();
 	gtk_widget_add_css_class(a->thumb, "round");
@@ -434,21 +907,26 @@ static void activate(GtkApplication *gapp, gpointer data)
 	gtk_button_set_child(GTK_BUTTON(a->thumb), a->thumb_pic);
 	g_signal_connect(a->thumb, "clicked", G_CALLBACK(open_gallery), a);
 
-	shut = gtk_button_new();
-	gtk_widget_add_css_class(shut, "shutter");
-	gtk_widget_set_halign(shut, GTK_ALIGN_CENTER);
-	gtk_widget_set_valign(shut, GTK_ALIGN_CENTER);
-	g_signal_connect(shut, "clicked", G_CALLBACK(shutter), a);
+	a->shutter = gtk_button_new();
+	gtk_widget_add_css_class(a->shutter, "shutter");
+	gtk_widget_set_halign(a->shutter, GTK_ALIGN_CENTER);
+	gtk_widget_set_valign(a->shutter, GTK_ALIGN_CENTER);
+	g_signal_connect(a->shutter, "clicked", G_CALLBACK(shutter), a);
 
-	sw = gtk_button_new_from_icon_name("object-rotate-right-symbolic");
-	gtk_widget_add_css_class(sw, "round");
-	gtk_widget_set_valign(sw, GTK_ALIGN_CENTER);
-	g_signal_connect(sw, "clicked", G_CALLBACK(switch_camera), a);
+	a->switch_btn = gtk_button_new_from_icon_name("object-rotate-right-symbolic");
+	gtk_widget_add_css_class(a->switch_btn, "round");
+	gtk_widget_set_valign(a->switch_btn, GTK_ALIGN_CENTER);
+	g_signal_connect(a->switch_btn, "clicked", G_CALLBACK(switch_camera), a);
 
 	gtk_center_box_set_start_widget(GTK_CENTER_BOX(bar), a->thumb);
-	gtk_center_box_set_center_widget(GTK_CENTER_BOX(bar), shut);
-	gtk_center_box_set_end_widget(GTK_CENTER_BOX(bar), sw);
-	gtk_overlay_add_overlay(GTK_OVERLAY(overlay), bar);
+	gtk_center_box_set_center_widget(GTK_CENTER_BOX(bar), a->shutter);
+	gtk_center_box_set_end_widget(GTK_CENTER_BOX(bar), a->switch_btn);
+	gtk_box_append(GTK_BOX(bottom), bar);
+	gtk_overlay_add_overlay(GTK_OVERLAY(overlay), bottom);
+
+	update_mode_buttons(a);
+	g_signal_connect(a->photo_btn, "toggled", G_CALLBACK(mode_toggled), a);
+	g_signal_connect(a->video_btn, "toggled", G_CALLBACK(mode_toggled), a);
 
 	a->info = gtk_label_new("");
 	gtk_widget_add_css_class(a->info, "info");
@@ -460,15 +938,22 @@ static void activate(GtkApplication *gapp, gpointer data)
 	a->msg = gtk_label_new("");
 	gtk_widget_add_css_class(a->msg, "msg");
 	gtk_label_set_wrap(GTK_LABEL(a->msg), TRUE);
+	gtk_widget_set_halign(a->msg, GTK_ALIGN_CENTER);
+	gtk_widget_set_valign(a->msg, GTK_ALIGN_CENTER);
 	gtk_widget_set_visible(a->msg, FALSE);
 	gtk_overlay_add_overlay(GTK_OVERLAY(overlay), a->msg);
+
+	a->stack = gtk_stack_new();
+	gtk_stack_set_transition_type(GTK_STACK(a->stack), GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT);
+	gtk_stack_add_named(GTK_STACK(a->stack), overlay, "camera");
+	gtk_stack_add_named(GTK_STACK(a->stack), settings_page(a), "settings");
 
 	kc = gtk_event_controller_key_new();
 	g_signal_connect(kc, "key-pressed", G_CALLBACK(key), a);
 	g_signal_connect(kc, "key-released", G_CALLBACK(key_up), a);
 	gtk_widget_add_controller(a->win, kc);
 
-	gtk_window_set_child(GTK_WINDOW(a->win), overlay);
+	gtk_window_set_child(GTK_WINDOW(a->win), a->stack);
 	gtk_window_present(GTK_WINDOW(a->win));
 	/*
 	 * the compositor binds the volume keys globally; while jellycam is focused it asks for
@@ -487,10 +972,13 @@ int main(int argc, char **argv)
 	/* the mali g57 has no vulkan driver: skip gtk's vulkan probe and its warnings */
 	g_setenv("GDK_DISABLE", "vulkan", FALSE);
 	a.debug = getenv("JELLYCAM_DEBUG") != NULL;
-	a.which = getenv("JELLYCAM_FRONT") ? 1 : 0;
+	jc_settings_load(&a.set);
+	if (getenv("JELLYCAM_FRONT"))
+		a.set.camera = 1;
 	a.fps_t0 = g_get_monotonic_time();
 	a.gapp = gtk_application_new("org.jellystar.Jellycam", G_APPLICATION_DEFAULT_FLAGS);
 	g_signal_connect(a.gapp, "activate", G_CALLBACK(activate), &a);
+	g_unix_signal_add(SIGUSR1, on_usr1, &a);
 	r = g_application_run(G_APPLICATION(a.gapp), argc, argv);
 	g_object_unref(a.gapp);
 	return r;

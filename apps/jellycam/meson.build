@@ -10,11 +10,15 @@ deps = [
   dependency('epoxy'),
   dependency('libjpeg'),
   dependency('libdrm'),	# drm_fourcc.h only
+  dependency('libavcodec'),
+  dependency('libavformat'),
+  dependency('libavutil'),
+  dependency('libpulse-simple'),
   cc.find_library('m'),
 ]
 
 executable('jellycam',
-  'main.c', 'cam.c', 'render.c', 'ctrl.c', 'af.c', 'save.c',
+  'main.c', 'cam.c', 'render.c', 'ctrl.c', 'af.c', 'save.c', 'settings.c', 'rec.c',
   dependencies : deps,
   install : true)
 

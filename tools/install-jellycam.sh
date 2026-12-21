@@ -11,7 +11,7 @@ src=/usr/src/jellycam
 [ -f "$src/meson.build" ] || { echo "no source in $src (see the comment at the top)" >&2; exit 1; }
 
 say "build dependencies"
-pacman -S --noconfirm --needed base-devel meson gtk4 libepoxy libjpeg-turbo libdrm
+pacman -S --noconfirm --needed base-devel meson gtk4 libepoxy libjpeg-turbo libdrm ffmpeg libpulse
 
 say "build"
 cd "$src"

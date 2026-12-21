@@ -6,12 +6,20 @@
  *   sharp    focus measure: gradient energy over the focus region, in blocks
  *   photo    full resolution demosaic (malvar-he-cutler), read back for the jpeg
  */
+#define _GNU_SOURCE
 #include "jellycam.h"
 
 #include <drm_fourcc.h>
+#include <fcntl.h>
 #include <glib.h>
+#include <linux/dma-buf.h>
+#include <linux/udmabuf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static const char vs_src[] =
 	"#version 300 es\n"
@@ -36,6 +44,7 @@ static const char fs_common[] =
 	"uniform float flash;\n"
 	"uniform float dgain;\n"
 	"uniform float rawscale;\n"	/* 65535 for the camera's r16 buffers, 1 for float copies */
+	"uniform vec4 crop;\n"		/* part of the upright picture in use */
 	"out vec4 color;\n"
 	"float px(ivec2 p) {\n"
 	"	p = clamp(p, ivec2(0), size - 1);\n"
@@ -97,7 +106,7 @@ static const char fs_preview[] =
 	"		color = vec4(0.0, 0.0, 0.0, 1.0);\n"
 	"		return;\n"
 	"	}\n"
-	"	vec2 s = to_sensor(uv * picture_size(), picture_size());\n"
+	"	vec2 s = to_sensor(crop.xy + uv * crop.zw, picture_size());\n"
 	"	ivec2 p = (ivec2(s) / 2) * 2;\n"
 	"	color = vec4(process(cell_clean(p, step2)), 1.0);\n"
 	/* focus marker: corner brackets, 3 px thick, a quarter of the side long */
@@ -194,12 +203,72 @@ static const char fs_photo[] =
 	"	if (ph == ivec2(1, 0)) return vec3(horiz, C, vert);\n"	/* green, red row */
 	"	return vec3(vert, C, horiz);\n"				/* green, blue row */
 	"}\n"
+	"uniform vec2 outsize;\n"
+	"uniform int sampling;\n"	/* 0 demosaic, 1 one 2x2 cell, 2 median of cells */
+	"uniform int step2;\n"
 	"void main() {\n"
-	/* row 0 of the framebuffer is the first row read back: the top of the jpeg */
-	"	vec2 o = floor(gl_FragCoord.xy);\n"
-	"	vec2 osz = picture_size();\n"
-	"	vec2 s = to_sensor(o + 0.5, osz);\n"
-	"	color = vec4(process(demosaic(ivec2(floor(s)))), 1.0);\n"
+	/* row 0 of the framebuffer is the first row read back: the top of the picture */
+	"	vec2 o = crop.xy + (floor(gl_FragCoord.xy) + 0.5) * crop.zw / outsize;\n"
+	"	vec2 s = to_sensor(o, picture_size());\n"
+	"	vec3 c;\n"
+	"	if (sampling == 0) c = demosaic(ivec2(floor(s)));\n"
+	"	else if (sampling == 1) c = cell((ivec2(s) / 2) * 2);\n"
+	"	else c = cell_clean((ivec2(s) / 2) * 2, step2);\n"
+	"	color = vec4(process(c), 1.0);\n"
+	"}\n";
+
+/*
+ * video: rgb (rows from the top) to nv12, bt.709 limited range. each output texel packs four
+ * bytes, so a plain rgba read-back gives the planes byte for byte. y: w/4 x h; uv: w/4 x h/2,
+ * two cb/cr pairs per texel, each the mean of a 2x2 block.
+ */
+static const char fs_yplane[] =
+	"uniform highp sampler2D rgb;\n"
+	"float luma(ivec2 p) {\n"
+	"	vec3 c = texelFetch(rgb, p, 0).rgb;\n"
+	"	return (16.0 + 219.0 * dot(c, vec3(0.2126, 0.7152, 0.0722))) / 255.0;\n"
+	"}\n"
+	"void main() {\n"
+	"	ivec2 p = ivec2(gl_FragCoord.xy) * ivec2(4, 1);\n"
+	"	color = vec4(luma(p), luma(p + ivec2(1, 0)), luma(p + ivec2(2, 0)), luma(p + ivec2(3, 0)));\n"
+	"}\n";
+
+/* the preview while recording: the finished video picture, scaled into the window */
+static const char fs_rgbview[] =
+	"uniform highp sampler2D rgb;\n"
+	"uniform vec4 rect;\n"
+	"uniform float view_h;\n"
+	"uniform vec4 fbox;\n"
+	"uniform vec4 fcol;\n"
+	"void main() {\n"
+	"	vec2 w = vec2(gl_FragCoord.x, view_h - gl_FragCoord.y);\n"
+	"	vec2 uv = (w - rect.xy) / rect.zw;\n"
+	"	if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {\n"
+	"		color = vec4(0.0, 0.0, 0.0, 1.0);\n"
+	"		return;\n"
+	"	}\n"
+	"	color = vec4(texture(rgb, uv).rgb, 1.0);\n"
+	"	if (fcol.a > 0.0) {\n"
+	"		vec2 d = w - fbox.xy;\n"
+	"		vec2 e = fbox.zw - d;\n"
+	"		vec2 m = min(d, e);\n"
+	"		if (min(m.x, m.y) >= 0.0 && min(m.x, m.y) < 3.0 && max(m.x, m.y) < fbox.z * 0.25)\n"
+	"			color = vec4(mix(color.rgb, fcol.rgb, fcol.a), 1.0);\n"
+	"	}\n"
+	"}\n";
+
+static const char fs_uvplane[] =
+	"uniform highp sampler2D rgb;\n"
+	"vec2 chroma(ivec2 p) {\n"
+	"	vec3 c = 0.25 * (texelFetch(rgb, p, 0).rgb + texelFetch(rgb, p + ivec2(1, 0), 0).rgb +\n"
+	"		texelFetch(rgb, p + ivec2(0, 1), 0).rgb + texelFetch(rgb, p + ivec2(1, 1), 0).rgb);\n"
+	"	float cb = dot(c, vec3(-0.1146, -0.3854, 0.5));\n"
+	"	float cr = dot(c, vec3(0.5, -0.4542, -0.0458));\n"
+	"	return (128.0 + 224.0 * vec2(cb, cr)) / 255.0;\n"
+	"}\n"
+	"void main() {\n"
+	"	ivec2 p = ivec2(gl_FragCoord.xy) * ivec2(4, 2);\n"
+	"	color = vec4(chroma(p), chroma(p + ivec2(2, 0)));\n"
 	"}\n";
 
 static GLuint compile(GLenum type, const char *a, const char *b)
@@ -254,7 +323,11 @@ int jc_gl_init(struct jc_gl *g)
 	g->photo = program(fs_photo);
 	g->dpc = program(fs_dpc);
 	g->sharp = program(fs_sharp);
-	if (!g->preview || !g->stats || !g->photo || !g->dpc || !g->sharp)
+	g->yplane = program(fs_yplane);
+	g->uvplane = program(fs_uvplane);
+	g->rgbview = program(fs_rgbview);
+	if (!g->preview || !g->stats || !g->photo || !g->dpc || !g->sharp || !g->yplane ||
+	    !g->uvplane || !g->rgbview)
 		return -1;
 	glGenVertexArrays(1, &g->vao);
 
@@ -336,6 +409,7 @@ static void setup(GLuint prog, GLuint tex, const struct jc_cam *c, const struct 
 	glUniform1i(glGetUniformLocation(prog, "mirror"), s->mirror);
 	glUniform1f(glGetUniformLocation(prog, "black"), s->black);
 	glUniform1f(glGetUniformLocation(prog, "rawscale"), 65535.0f);
+	glUniform4fv(glGetUniformLocation(prog, "crop"), 1, c->crop);
 	if (p) {
 		glUniform1f(glGetUniformLocation(prog, "dgain"), p->dgain);
 		glUniform3fv(glGetUniformLocation(prog, "wb"), 1, p->wb);
@@ -358,8 +432,9 @@ static void picture_rect(const struct jc_cam *c, int view_w, int view_h, float r
 	const struct jc_sensor *s = c->s;
 	float pw = (s->quarter_turns & 1) ? s->height : s->width;
 	float ph = (s->quarter_turns & 1) ? s->width : s->height;
-	float k = view_w / pw < view_h / ph ? view_w / pw : view_h / ph;
-	float rw = pw * k, rh = ph * k;
+	float cw = c->crop[2], ch = c->crop[3];
+	float k = view_w / cw < view_h / ch ? view_w / cw : view_h / ch;
+	float rw = cw * k, rh = ch * k;
 
 	rect[0] = (view_w - rw) / 2;
 	rect[1] = rh < view_h * 0.8f ? (view_h - rh) / 2 : 0;
@@ -377,8 +452,8 @@ void jc_gl_view_to_sensor(const struct jc_cam *c, int view_w, int view_h, float 
 	float rect[4], pw, ph, ox, oy, W = s->width, H = s->height;
 
 	picture_rect(c, view_w, view_h, rect, &pw, &ph);
-	ox = (x - rect[0]) / rect[2] * pw;
-	oy = (y - rect[1]) / rect[3] * ph;
+	ox = c->crop[0] + (x - rect[0]) / rect[2] * c->crop[2];
+	oy = c->crop[1] + (y - rect[1]) / rect[3] * c->crop[3];
 	if (s->mirror)
 		ox = pw - ox;
 	switch (s->quarter_turns) {
@@ -404,8 +479,8 @@ void jc_gl_sensor_to_view(const struct jc_cam *c, int view_w, int view_h, float 
 	}
 	if (s->mirror)
 		ox = pw - ox;
-	*x = rect[0] + ox / pw * rect[2];
-	*y = rect[1] + oy / ph * rect[3];
+	*x = rect[0] + (ox - c->crop[0]) / c->crop[2] * rect[2];
+	*y = rect[1] + (oy - c->crop[1]) / c->crop[3] * rect[3];
 }
 
 void jc_gl_preview(struct jc_gl *g, const struct jc_cam *c, int index, const struct jc_proc *p,
@@ -415,6 +490,7 @@ void jc_gl_preview(struct jc_gl *g, const struct jc_cam *c, int index, const str
 
 	picture_rect(c, view_w, view_h, rect, &pw, &ph);
 	rw = rect[2];
+	pw = c->crop[2];
 	glViewport(0, 0, view_w, view_h);
 	setup(g->preview, g->tex[index], c, p);
 	glUniform4fv(glGetUniformLocation(g->preview, "rect"), 1, rect);
@@ -460,12 +536,30 @@ double jc_gl_sharpness(struct jc_gl *g, const struct jc_cam *c, int index, const
 	return ls > 1e-3 ? gs / ls : 0;
 }
 
+/* the picture pass, shared by photos and video: crop, scale and colour into the bound target */
+static void picture_pass(struct jc_gl *g, const struct jc_cam *c, GLuint src, bool float_src,
+			 const struct jc_proc *p, int w, int h)
+{
+	float k = c->crop[2] / w;	/* sensor pixels per output pixel */
+	int sampling = k < 1.4f ? 0 : k < 2.6f ? 1 : 2;
+	int st = (int)(k / 2) & ~1;
+
+	glViewport(0, 0, w, h);
+	setup(g->photo, src, c, p);
+	if (float_src)
+		glUniform1f(glGetUniformLocation(g->photo, "rawscale"), 1.0f);
+	glUniform2f(glGetUniformLocation(g->photo, "outsize"), (float)w, (float)h);
+	glUniform1i(glGetUniformLocation(g->photo, "sampling"), sampling);
+	glUniform1i(glGetUniformLocation(g->photo, "step2"), st < 2 ? 2 : st);
+	draw(g->vao);
+}
+
 uint8_t *jc_gl_photo(struct jc_gl *g, const struct jc_cam *c, int index, const struct jc_proc *p,
-		     int *w, int *h)
+		     float scale, int *w, int *h)
 {
 	const struct jc_sensor *s = c->s;
-	int pw = (s->quarter_turns & 1) ? s->height : s->width;
-	int ph = (s->quarter_turns & 1) ? s->width : s->height;
+	int pw = ((int)(c->crop[2] * scale)) & ~1;
+	int ph = ((int)(c->crop[3] * scale)) & ~1;
 	GLuint fbo, rb, fixed = 0, fixed_fbo = 0, src = g->tex[index];
 	uint8_t *rgba = malloc((size_t)pw * ph * 4);
 	struct jc_proc q = *p;
@@ -504,11 +598,7 @@ uint8_t *jc_gl_photo(struct jc_gl *g, const struct jc_cam *c, int index, const s
 		free(rgba);
 		rgba = NULL;
 	} else {
-		glViewport(0, 0, pw, ph);
-		setup(g->photo, src, c, &q);
-		if (src == fixed)
-			glUniform1f(glGetUniformLocation(g->photo, "rawscale"), 1.0f);
-		draw(g->vao);
+		picture_pass(g, c, src, src == fixed, &q, pw, ph);
 		glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 	}
 	glDeleteFramebuffers(1, &fbo);
@@ -518,4 +608,259 @@ uint8_t *jc_gl_photo(struct jc_gl *g, const struct jc_cam *c, int index, const s
 	*w = pw;
 	*h = ph;
 	return rgba;
+}
+
+static GLuint target(GLenum fmt, int w, int h, GLuint *fbo)
+{
+	GLuint t;
+
+	glGenTextures(1, &t);
+	glBindTexture(GL_TEXTURE_2D, t);
+	glTexStorage2D(GL_TEXTURE_2D, 1, fmt, w, h);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glGenFramebuffers(1, fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, *fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+	return t;
+}
+
+/* a linear rgba8 render target in a udmabuf, at offset */
+static int vbuf_target(struct jc_gl *g, int buf, int plane, int w, int h, size_t offset)
+{
+	EGLDisplay d = eglGetCurrentDisplay();
+	EGLAttrib a[] = {
+		EGL_WIDTH, w, EGL_HEIGHT, h,
+		EGL_LINUX_DRM_FOURCC_EXT, DRM_FORMAT_ABGR8888,
+		EGL_DMA_BUF_PLANE0_FD_EXT, g->vbuf_dmabuf[buf],
+		EGL_DMA_BUF_PLANE0_OFFSET_EXT, (EGLAttrib)offset,
+		EGL_DMA_BUF_PLANE0_PITCH_EXT, g->vbuf_pitch,
+		EGL_NONE,
+	};
+	EGLImage img = eglCreateImage(d, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a);
+	GLuint *tex = plane ? &g->uv_tex[buf] : &g->y_tex[buf];
+	GLuint *fbo = plane ? &g->uv_fbo[buf] : &g->y_fbo[buf];
+
+	if (!img)
+		return -1;
+	g->vbuf_img[buf * 2 + plane] = img;
+	glGenTextures(1, tex);
+	glBindTexture(GL_TEXTURE_2D, *tex);
+	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, img);
+	glGenFramebuffers(1, fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, *fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *tex, 0);
+	return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE ? 0 : -1;
+}
+
+/* the nv12 planes in two udmabufs: memfd pages the cpu reads cached, the gpu writes directly */
+static int vbuf_setup(struct jc_gl *g, int w, int h)
+{
+	int u = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+
+	if (u < 0)
+		return -1;
+	g->vbuf_pitch = ((unsigned)w + 63) & ~63u;
+	g->vbuf_size = ((size_t)g->vbuf_pitch * h * 3 / 2 + 4095) & ~(size_t)4095;
+	for (int b = 0; b < 2; b++) {
+		struct udmabuf_create c = { 0 };
+		int fd = memfd_create("jellycam-nv12", MFD_ALLOW_SEALING | MFD_CLOEXEC);
+
+		g->vbuf_fd[b] = fd;
+		if (fd < 0 || ftruncate(fd, (off_t)g->vbuf_size) < 0 ||
+		    fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) < 0)
+			goto fail;
+		c.memfd = fd;
+		c.flags = UDMABUF_FLAGS_CLOEXEC;
+		c.size = g->vbuf_size;
+		g->vbuf_dmabuf[b] = ioctl(u, UDMABUF_CREATE, &c);
+		if (g->vbuf_dmabuf[b] < 0)
+			goto fail;
+		g->vbuf_map[b] = mmap(NULL, g->vbuf_size, PROT_READ, MAP_SHARED, fd, 0);
+		if (g->vbuf_map[b] == MAP_FAILED) {
+			g->vbuf_map[b] = NULL;
+			goto fail;
+		}
+		if (vbuf_target(g, b, 0, w / 4, h, 0) < 0 ||
+		    vbuf_target(g, b, 1, w / 4, h / 2, (size_t)g->vbuf_pitch * h) < 0)
+			goto fail;
+	}
+	close(u);
+	return 0;
+fail:
+	close(u);
+	return -1;
+}
+
+int jc_gl_video_setup(struct jc_gl *g, int w, int h)
+{
+	jc_gl_video_release(g);
+	if (w % 4 || h % 2)
+		return -1;
+	g->vw = w;
+	g->vh = h;
+	g->rgb_tex = target(GL_RGBA8, w, h, &g->rgb_fbo);
+	/* the preview scales it while recording */
+	glBindTexture(GL_TEXTURE_2D, g->rgb_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	for (int b = 0; b < 2; b++)
+		g->vbuf_fd[b] = g->vbuf_dmabuf[b] = -1;
+	g->zero_copy = !getenv("JELLYCAM_NO_UDMABUF") && vbuf_setup(g, w, h) == 0;
+	if (!g->zero_copy) {
+		fprintf(stderr, "jellycam: no udmabuf render target, video uses read-back\n");
+		jc_gl_video_release(g);
+		g->vw = w;
+		g->vh = h;
+		for (int b = 0; b < 2; b++)
+			g->vbuf_fd[b] = g->vbuf_dmabuf[b] = -1;
+		g->rgb_tex = target(GL_RGBA8, w, h, &g->rgb_fbo);
+		glBindTexture(GL_TEXTURE_2D, g->rgb_tex);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		g->y_tex[0] = target(GL_RGBA8, w / 4, h, &g->y_fbo[0]);
+		g->uv_tex[0] = target(GL_RGBA8, w / 4, h / 2, &g->uv_fbo[0]);
+		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+			jc_gl_video_release(g);
+			return -1;
+		}
+	}
+	g->vbuf_cur = 0;
+	return 0;
+}
+
+void jc_gl_video_release(struct jc_gl *g)
+{
+	EGLDisplay d = eglGetCurrentDisplay();
+
+	if (!g->vw)
+		return;
+	glDeleteFramebuffers(1, &g->rgb_fbo);
+	glDeleteTextures(1, &g->rgb_tex);
+	glDeleteFramebuffers(2, g->y_fbo);
+	glDeleteFramebuffers(2, g->uv_fbo);
+	glDeleteTextures(2, g->y_tex);
+	glDeleteTextures(2, g->uv_tex);
+	memset(g->y_fbo, 0, sizeof(g->y_fbo));
+	memset(g->uv_fbo, 0, sizeof(g->uv_fbo));
+	memset(g->y_tex, 0, sizeof(g->y_tex));
+	memset(g->uv_tex, 0, sizeof(g->uv_tex));
+	for (int i = 0; i < 4; i++) {
+		if (g->vbuf_img[i])
+			eglDestroyImage(d, g->vbuf_img[i]);
+		g->vbuf_img[i] = NULL;
+	}
+	for (int b = 0; b < 2; b++) {
+		if (g->vbuf_fence[b])
+			glDeleteSync(g->vbuf_fence[b]);
+		g->vbuf_fence[b] = NULL;
+		if (g->vbuf_map[b])
+			munmap(g->vbuf_map[b], g->vbuf_size);
+		g->vbuf_map[b] = NULL;
+		if (g->vbuf_dmabuf[b] >= 0)
+			close(g->vbuf_dmabuf[b]);
+		if (g->vbuf_fd[b] >= 0)
+			close(g->vbuf_fd[b]);
+		g->vbuf_dmabuf[b] = g->vbuf_fd[b] = -1;
+	}
+	g->zero_copy = false;
+	g->vw = g->vh = 0;
+}
+
+static void plane(struct jc_gl *g, GLuint prog, GLuint fbo, int w, int h)
+{
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glViewport(0, 0, w, h);
+	glUseProgram(prog);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g->rgb_tex);
+	glUniform1i(glGetUniformLocation(prog, "rgb"), 0);
+	draw(g->vao);
+}
+
+/* copies buffer b out as packed nv12, once the gpu is done with it */
+static void vbuf_read(struct jc_gl *g, int b, uint8_t *nv12)
+{
+	struct dma_buf_sync s = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+	const uint8_t *src = g->vbuf_map[b];
+	size_t w = (size_t)g->vw;
+
+	glClientWaitSync(g->vbuf_fence[b], GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000);
+	glDeleteSync(g->vbuf_fence[b]);
+	g->vbuf_fence[b] = NULL;
+	/* drop stale cpu cache lines over what the gpu wrote */
+	ioctl(g->vbuf_dmabuf[b], DMA_BUF_IOCTL_SYNC, &s);
+	for (int y = 0; y < g->vh * 3 / 2; y++)
+		memcpy(nv12 + y * w, src + (size_t)y * g->vbuf_pitch, w);
+	s.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+	ioctl(g->vbuf_dmabuf[b], DMA_BUF_IOCTL_SYNC, &s);
+}
+
+/*
+ * renders this frame's video picture as nv12. with udmabuf the result is handed over one
+ * frame later (the previous frame's comes back now); with read-back it is this frame.
+ * returns false when there is nothing to hand over yet.
+ */
+bool jc_gl_video_frame(struct jc_gl *g, const struct jc_cam *c, int index, const struct jc_proc *p,
+		       int64_t ts, uint8_t *nv12, int64_t *nv12_ts)
+{
+	struct jc_proc q = *p;
+	int b = g->vbuf_cur, prev = b ^ 1;
+	bool got = false;
+
+	q.flash = 0;
+	glBindFramebuffer(GL_FRAMEBUFFER, g->rgb_fbo);
+	picture_pass(g, c, g->tex[index], false, &q, g->vw, g->vh);
+	if (!g->zero_copy) {
+		plane(g, g->yplane, g->y_fbo[0], g->vw / 4, g->vh);
+		glReadPixels(0, 0, g->vw / 4, g->vh, GL_RGBA, GL_UNSIGNED_BYTE, nv12);
+		plane(g, g->uvplane, g->uv_fbo[0], g->vw / 4, g->vh / 2);
+		glReadPixels(0, 0, g->vw / 4, g->vh / 2, GL_RGBA, GL_UNSIGNED_BYTE,
+			     nv12 + (size_t)g->vw * g->vh);
+		*nv12_ts = ts;
+		return true;
+	}
+	if (g->vbuf_fence[b])	/* not handed over yet: drop it */
+		glDeleteSync(g->vbuf_fence[b]);
+	plane(g, g->yplane, g->y_fbo[b], g->vw / 4, g->vh);
+	plane(g, g->uvplane, g->uv_fbo[b], g->vw / 4, g->vh / 2);
+	g->vbuf_fence[b] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	g->vbuf_ts[b] = ts;
+	glFlush();
+	if (g->vbuf_fence[prev]) {
+		vbuf_read(g, prev, nv12);
+		*nv12_ts = g->vbuf_ts[prev];
+		got = true;
+	}
+	g->vbuf_cur = prev;
+	return got;
+}
+
+/* forget frames still in the read-back pipeline (a new recording starts clean) */
+void jc_gl_video_reset(struct jc_gl *g)
+{
+	for (int b = 0; b < 2; b++) {
+		if (g->vbuf_fence[b])
+			glDeleteSync(g->vbuf_fence[b]);
+		g->vbuf_fence[b] = NULL;
+	}
+}
+
+/* the preview from this frame's video picture */
+void jc_gl_preview_video(struct jc_gl *g, const struct jc_cam *c, const struct jc_proc *p,
+			 int view_w, int view_h)
+{
+	float rect[4], pw, ph;
+
+	picture_rect(c, view_w, view_h, rect, &pw, &ph);
+	glViewport(0, 0, view_w, view_h);
+	glUseProgram(g->rgbview);
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, g->rgb_tex);
+	glUniform1i(glGetUniformLocation(g->rgbview, "rgb"), 0);
+	glUniform4fv(glGetUniformLocation(g->rgbview, "rect"), 1, rect);
+	glUniform1f(glGetUniformLocation(g->rgbview, "view_h"), view_h);
+	glUniform4fv(glGetUniformLocation(g->rgbview, "fbox"), 1, p->fbox);
+	glUniform4fv(glGetUniformLocation(g->rgbview, "fcol"), 1, p->fcol);
+	draw(g->vao);
 }

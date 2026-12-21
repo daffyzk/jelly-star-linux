@@ -24,14 +24,29 @@ wait.
   still during a sweep. The marker is white while searching, green when sharp, yellow when there
   is nothing to focus on. The lens driver lives in `kernel/modules/jelly-cam/s5kgm2.c`
   (`focus_absolute` on the sensor subdev).
-- Photos go to `~/Pictures/Camera`, JPEG quality 92, written in a worker thread.
+- Photos go to `~/Pictures/Camera`, written in a worker thread.
+- Video: PHOTO / VIDEO under the shutter. H.264 (libx264) with AAC sound from the default
+  PulseAudio/PipeWire source, MP4 in `~/Videos/Camera`. The sensor runs a video mode at the
+  chosen frame rate; the GPU renders each frame as NV12 straight into a udmabuf (cached
+  system memory), read one frame behind, so recording costs about 3 ms a frame. Without
+  `/dev/udmabuf` it falls back to `glReadPixels` (about 15 fps). Timestamps come from the
+  capture time of each frame; sound is aligned to the first frame.
+- Settings (gear, top right), kept in `~/.config/jellycam/settings.ini` (commented, editable):
+  - photo: aspect 4:3 / 16:9 / 1:1, full or half resolution, JPEG quality;
+  - exposure: white balance (auto or presets), ISO, shutter speed, EV; for photo and video;
+  - video: 1080p or 720p, 24 / 30 / 60 fps (60 records 720p), 16:9 or 4:3, quality, sound on
+    or off, sound in the MP4 or in a separate `.m4a` next to it.
+  The last camera and mode are remembered too.
 - `JELLYCAM_DEBUG=1` shows frame rate, exposure, gain and white balance; `JELLYCAM_FRONT=1`
   starts on the front camera, `JELLYCAM_KEYLOG=1` logs hardware keys and what is passed on.
+  `kill -USR1 <pid>` presses the shutter (scripted tests).
 
-Build on the phone: `meson setup build && ninja -C build`. Needs gtk4, libepoxy, libjpeg-turbo
-and libdrm headers.
+Build on the phone: `meson setup build && ninja -C build`. Needs gtk4, libepoxy, libjpeg-turbo,
+libdrm, ffmpeg (libavcodec with libx264) and libpulse headers.
 
 ## Known issues
 
 - Low light is noisy: no noise reduction.
+- 60 fps video records about 47 fps (720p): the colour pass is too slow. A cheaper video
+  debayer would fix it.
 - Colours are not calibrated (see the calibration plan in docs/bringup-log.md).

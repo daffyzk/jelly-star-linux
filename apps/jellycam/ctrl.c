@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
-/* automatic exposure (exposure time first, then analogue gain) and grey-world white balance */
+/*
+ * exposure (time first, then analogue gain, then digital gain) and grey-world white balance.
+ * iso, shutter time and white balance can each be fixed in the settings; the rest stays automatic.
+ * iso 100 is taken as 1x total gain.
+ */
 #include "jellycam.h"
 
 #include <linux/v4l2-controls.h>
@@ -19,6 +23,27 @@ void jc_ctrl_reset(struct jc_ctrl *a, const struct jc_cam *c)
 	a->wb[2] = 1.6f;
 	a->exposure_dirty = true;
 	a->info[0] = 0;
+}
+
+/* white balance presets: red and blue gains (green 1), rough values for these sensors */
+static const float wb_presets[][2] = {
+	[JC_WB_DAYLIGHT] = { 1.95f, 1.55f },
+	[JC_WB_CLOUDY] = { 2.15f, 1.40f },
+	[JC_WB_TUNGSTEN] = { 1.25f, 2.60f },
+	[JC_WB_FLUORESCENT] = { 1.60f, 2.15f },
+};
+
+void jc_ctrl_settings(struct jc_ctrl *a, const struct jc_settings *s)
+{
+	a->wb_mode = s->wb;
+	a->iso = s->iso;
+	a->shutter = s->shutter;
+	a->ev = s->ev;
+	if (a->wb_mode != JC_WB_AUTO) {
+		a->wb[0] = wb_presets[a->wb_mode][0];
+		a->wb[2] = wb_presets[a->wb_mode][1];
+	}
+	a->exposure_dirty = true;
 }
 
 static double clampd(double v, double lo, double hi)
@@ -56,27 +81,42 @@ void jc_ctrl_update(struct jc_ctrl *a, const struct jc_cam *c, const uint8_t *st
 	clip /= JC_STATS_W * JC_STATS_H;
 
 	/* exposure: move part of the way each step so it does not oscillate */
-	ratio = TARGET / (mean > 1e-4 ? mean : 1e-4);
+	ratio = TARGET * pow(2.0, a->ev) / (mean > 1e-4 ? mean : 1e-4);
 	if (clip > 0.02)
 		ratio = fmin(ratio, 0.85);
 	ratio = clampd(pow(ratio, 0.6), 0.5, 2.0);
-	if (fabs(ratio - 1.0) > 0.04) {
+	if (fabs(ratio - 1.0) > 0.04 || a->exposure_dirty) {
 		total = a->exposure * a->gain * a->dgain * ratio;
-		a->exposure = clampd(total / gmin, c->exposure_min, c->exposure_max);
-		a->gain = clampd(total / a->exposure, gmin, gmax);
-		a->dgain = clampd(total / (a->exposure * a->gain), 1.0, DGAIN_MAX);
+		if (a->shutter > 0)
+			a->exposure = clampd(1.0 / a->shutter / c->line_time, c->exposure_min,
+					     c->exposure_max);
+		if (a->iso > 0) {
+			double want = a->iso / 100.0;
+
+			a->gain = clampd(want, gmin, gmax);
+			a->dgain = clampd(want / a->gain, 1.0, DGAIN_MAX);
+			if (a->shutter <= 0)
+				a->exposure = clampd(total / (a->gain * a->dgain), c->exposure_min,
+						     c->exposure_max);
+		} else {
+			if (a->shutter <= 0)
+				a->exposure = clampd(total / gmin, c->exposure_min, c->exposure_max);
+			a->gain = clampd(total / a->exposure, gmin, gmax);
+			a->dgain = clampd(total / (a->exposure * a->gain), 1.0, DGAIN_MAX);
+		}
 		a->exposure_dirty = true;
 	}
 
-	/* white balance: grey world, smoothed */
-	if (g > 1.0 && r > 0.01 && b > 0.01) {
+	/* white balance: grey world, smoothed, unless a preset is chosen */
+	if (a->wb_mode == JC_WB_AUTO && g > 1.0 && r > 0.01 && b > 0.01) {
 		float tr = (float)clampd(g / r, 0.5, 4.0), tb = (float)clampd(g / b, 0.5, 4.0);
 
 		a->wb[0] += 0.15f * (tr - a->wb[0]);
 		a->wb[2] += 0.15f * (tb - a->wb[2]);
 	}
-	snprintf(a->info, sizeof(a->info), "exp %d gain %.2f*%.2f wb %.2f %.2f mean %.3f clip %.3f",
-		 (int)a->exposure, a->gain, a->dgain, a->wb[0], a->wb[2], mean, clip);
+	snprintf(a->info, sizeof(a->info), "1/%.0f s iso %.0f wb %.2f %.2f mean %.3f clip %.3f",
+		 1.0 / (a->exposure * c->line_time), 100 * a->gain * a->dgain, a->wb[0], a->wb[2],
+		 mean, clip);
 }
 
 void jc_ctrl_apply(struct jc_ctrl *a, struct jc_cam *c)

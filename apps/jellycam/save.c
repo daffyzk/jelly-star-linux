@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* jpeg encoding in a worker thread, into ~/Pictures/Camera */
+/* jpeg encoding in a worker thread, into ~/Pictures/Camera; file names for photos and videos */
 #include "jellycam.h"
 
 #include <glib.h>
@@ -7,13 +7,14 @@
 #include <jpeglib.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <string.h>
 
 #define THUMB 160
 
 struct job {
 	uint8_t *rgba;
-	int w, h;
+	int w, h, quality;
 	void (*done)(const char *path, void *thumb, int tw, int th, void *user);
 	void *user;
 	char *path;
@@ -31,24 +32,29 @@ static gboolean finish(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
-static char *new_path(void)
+/* <xdg dir>/Camera/<prefix>_<date>_<time>[_n].<ext>; dir_kind "pictures" or "videos" */
+char *jc_media_path(const char *dir_kind, const char *prefix, const char *ext)
 {
-	const char *pics = g_get_user_special_dir(G_USER_DIRECTORY_PICTURES);
-	g_autofree char *dir = g_build_filename(pics ? pics : g_get_home_dir(), "Camera", NULL);
+	bool video = g_str_equal(dir_kind, "videos");
+	const char *base = g_get_user_special_dir(video ? G_USER_DIRECTORY_VIDEOS
+						       : G_USER_DIRECTORY_PICTURES);
+	g_autofree char *fallback = g_build_filename(g_get_home_dir(),
+						     video ? "Videos" : "Pictures", NULL);
+	g_autofree char *dir = g_build_filename(base ? base : fallback, "Camera", NULL);
 	g_autoptr(GDateTime) now = g_date_time_new_now_local();
 	g_autofree char *stamp = g_date_time_format(now, "%Y%m%d_%H%M%S");
 	char *path;
 
 	g_mkdir_with_parents(dir, 0755);
-	path = g_strdup_printf("%s/IMG_%s.jpg", dir, stamp);
+	path = g_strdup_printf("%s/%s_%s.%s", dir, prefix, stamp, ext);
 	for (int n = 1; g_file_test(path, G_FILE_TEST_EXISTS); n++) {
 		g_free(path);
-		path = g_strdup_printf("%s/IMG_%s_%d.jpg", dir, stamp, n);
+		path = g_strdup_printf("%s/%s_%s_%d.%s", dir, prefix, stamp, n, ext);
 	}
 	return path;
 }
 
-static int write_jpeg(const char *path, const uint8_t *rgba, int w, int h)
+static int write_jpeg(const char *path, const uint8_t *rgba, int w, int h, int quality)
 {
 	struct jpeg_compress_struct ci;
 	struct jpeg_error_mgr err;
@@ -67,7 +73,7 @@ static int write_jpeg(const char *path, const uint8_t *rgba, int w, int h)
 	ci.input_components = 4;
 	ci.in_color_space = JCS_EXT_RGBX;
 	jpeg_set_defaults(&ci);
-	jpeg_set_quality(&ci, 92, TRUE);
+	jpeg_set_quality(&ci, quality, TRUE);
 	jpeg_start_compress(&ci, TRUE);
 	while (ci.next_scanline < ci.image_height) {
 		JSAMPROW row = (JSAMPROW)(rgba + (size_t)ci.next_scanline * w * 4);
@@ -87,8 +93,8 @@ static gpointer worker(gpointer data)
 	struct job *j = data;
 	int step;
 
-	j->path = new_path();
-	if (write_jpeg(j->path, j->rgba, j->w, j->h) < 0)
+	j->path = jc_media_path("pictures", "IMG", "jpg");
+	if (write_jpeg(j->path, j->rgba, j->w, j->h, j->quality) < 0)
 		g_printerr("jellycam: cannot write %s\n", j->path);
 
 	/* square centre crop for the round gallery button: nearest sample */
@@ -112,7 +118,7 @@ static gpointer worker(gpointer data)
 	return NULL;
 }
 
-void jc_save_async(uint8_t *rgba, int w, int h,
+void jc_save_async(uint8_t *rgba, int w, int h, int quality,
 		   void (*done)(const char *path, void *thumb, int tw, int th, void *user), void *user)
 {
 	struct job *j = g_new0(struct job, 1);
@@ -120,6 +126,7 @@ void jc_save_async(uint8_t *rgba, int w, int h,
 	j->rgba = rgba;
 	j->w = w;
 	j->h = h;
+	j->quality = quality;
 	j->done = done;
 	j->user = user;
 	g_thread_unref(g_thread_new("jellycam-save", worker, j));

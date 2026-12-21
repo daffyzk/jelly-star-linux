@@ -30,6 +30,9 @@ const struct jc_sensor jc_sensors[2] = {
 	{
 		.name = "main", .video = "jelly-cam main", .subdev = "s5kgm2 ",
 		.width = 4000, .height = 3000,
+		.photo = { 4000, 3000 },
+		/* 16:9 centre crop, up to 120 fps; the full mode runs at 29.75 fps */
+		.video169 = { 1984, 1112 }, .video43 = { 4000, 3000 },
 		.mbus_code = 0x300a /* SGRBG10_1X10 */, .fourcc = V4L2_PIX_FMT_SGRBG10,
 		.red_x = 1, .red_y = 0, .quarter_turns = 1, .mirror = false, .black = 64,
 		.gain_min = 32, .gain_max = 1024, .gain_factor = gm2_factor, .gain_code = gm2_code,
@@ -38,6 +41,9 @@ const struct jc_sensor jc_sensors[2] = {
 	{
 		.name = "front", .video = "jelly-cam front", .subdev = "imx219 ",
 		.width = 3280, .height = 2464,
+		.photo = { 3280, 2464 },
+		/* 1920x1080 crop at 30 fps, 1640x1232 binned at up to 55 fps */
+		.video169 = { 1920, 1080 }, .video43 = { 1640, 1232 },
 		.mbus_code = 0x300f /* SRGGB10_1X10 */, .fourcc = V4L2_PIX_FMT_SRGGB10,
 		.red_x = 0, .red_y = 0, .quarter_turns = 1, .mirror = true, .black = 64,
 		.gain_min = 0, .gain_max = 232, .gain_factor = imx_factor, .gain_code = imx_code,
@@ -101,8 +107,69 @@ static void ctrl_range(int fd, uint32_t id, int *min, int *max)
 	}
 }
 
-int jc_cam_open(struct jc_cam *c, const struct jc_sensor *s)
+static int get_ctrl(int fd, uint32_t id, int64_t *v)
 {
+	struct v4l2_ext_control ec = { .id = id };
+	struct v4l2_ext_controls ecs = { .which = V4L2_CTRL_WHICH_CUR_VAL, .count = 1, .controls = &ec };
+
+	if (xioctl(fd, VIDIOC_G_EXT_CTRLS, &ecs) < 0)
+		return -1;
+	/* pixel rate is a 64-bit control, the rest are 32-bit */
+	*v = id == V4L2_CID_PIXEL_RATE ? ec.value64 : ec.value;
+	return 0;
+}
+
+/* frame rate through vertical blanking; fps 0 keeps the mode's own (fastest) rate */
+static void set_rate(struct jc_cam *c, double fps)
+{
+	int64_t rate = 0, hblank = 0, vblank = 0;
+	int vmin = 0, vmax = 0;
+	double line_len;
+
+	if (get_ctrl(c->sd, V4L2_CID_PIXEL_RATE, &rate) < 0 || rate <= 0 ||
+	    get_ctrl(c->sd, V4L2_CID_HBLANK, &hblank) < 0) {
+		c->line_time = 1.0 / 30 / (c->s->height + 100);
+		c->fps = 30;
+		return;
+	}
+	line_len = (double)c->s->width + hblank;
+	ctrl_range(c->sd, V4L2_CID_VBLANK, &vmin, &vmax);
+	if (fps > 0 && vmax > 0) {
+		int want = (int)(rate / (line_len * fps) + 0.5) - (int)c->s->height;
+
+		want = want < vmin ? vmin : want > vmax ? vmax : want;
+		jc_cam_set_ctrl(c, V4L2_CID_VBLANK, want);
+	}
+	get_ctrl(c->sd, V4L2_CID_VBLANK, &vblank);
+	c->line_time = line_len / rate;
+	c->fps = rate / (line_len * (c->s->height + vblank));
+}
+
+void jc_cam_set_crop(struct jc_cam *c, double aspect)
+{
+	const struct jc_sensor *s = c->s;
+	float pw = (s->quarter_turns & 1) ? s->height : s->width;
+	float ph = (s->quarter_turns & 1) ? s->width : s->height;
+	float w = pw, h = ph;
+
+	if (aspect > 0) {
+		if (pw / ph > aspect)
+			w = ph * aspect;
+		else
+			h = pw / aspect;
+	}
+	/* whole bayer cells, centred */
+	w = (float)((int)w & ~1);
+	h = (float)((int)h & ~1);
+	c->crop[0] = (float)((int)((pw - w) / 2) & ~1);
+	c->crop[1] = (float)((int)((ph - h) / 2) & ~1);
+	c->crop[2] = w;
+	c->crop[3] = h;
+}
+
+int jc_cam_open(struct jc_cam *c, const struct jc_sensor *sensor, struct jc_mode m, double fps)
+{
+	const struct jc_sensor *s;
 	struct v4l2_subdev_format sf = { .which = V4L2_SUBDEV_FORMAT_ACTIVE, .pad = 0 };
 	struct v4l2_format f = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE };
 	struct v4l2_requestbuffers rb = {
@@ -111,7 +178,10 @@ int jc_cam_open(struct jc_cam *c, const struct jc_sensor *s)
 	int type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 
 	memset(c, 0, sizeof(*c));
-	c->s = s;
+	c->mode = *sensor;
+	c->mode.width = m.width;
+	c->mode.height = m.height;
+	c->s = s = &c->mode;
 	c->pending = c->shown = -1;
 	for (unsigned i = 0; i < JC_NBUF; i++)
 		c->dmabuf[i] = -1;
@@ -159,9 +229,12 @@ int jc_cam_open(struct jc_cam *c, const struct jc_sensor *s)
 		jc_cam_requeue(c, i);
 	}
 
+	set_rate(c, fps);
+	/* the exposure limit follows the frame length */
 	c->exposure_min = 1;
 	c->exposure_max = 1000;
 	ctrl_range(c->sd, V4L2_CID_EXPOSURE, &c->exposure_min, &c->exposure_max);
+	jc_cam_set_crop(c, 0);
 	{
 		int fmin = 0;
 
@@ -236,6 +309,8 @@ bool jc_cam_dequeue(struct jc_cam *c)
 		if (c->pending >= 0)
 			jc_cam_requeue(c, c->pending);
 		c->pending = b.index;
+		if (b.index < JC_NBUF)
+			c->ts[b.index] = (int64_t)b.timestamp.tv_sec * 1000000 + b.timestamp.tv_usec;
 		c->frames++;
 		got = true;
 	}
