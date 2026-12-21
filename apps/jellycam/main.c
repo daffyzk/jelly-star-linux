@@ -37,6 +37,7 @@ struct app {
 	gint64 rec_t0;
 	guint timer_src, msg_src;
 	bool finishing;		/* a recording is being written out */
+	GLsync buf_fence[JC_NBUF];	/* gpu still reading this camera buffer (video) */
 	double t_video, t_render;	/* debug: summed milliseconds over the last 30 frames */
 	unsigned t_n;
 	bool close_after;	/* close the window once it is */
@@ -45,6 +46,73 @@ struct app {
 static bool video_mode(const struct app *a)
 {
 	return a->set.mode == 1;
+}
+
+/*
+ * every camera frame as it arrives, whether or not the screen draws: exposure, white balance
+ * and focus, then video. doing this on the display's refresh would drop frames whenever
+ * camera and display rates beat against each other, and stop with the screen off.
+ */
+static void camera_frame(int index, int64_t ts_us, void *user)
+{
+	struct app *a = user;
+	gint64 t;
+	int64_t ts;
+
+	if (!a->running)
+		return;
+	gtk_gl_area_make_current(GTK_GL_AREA(a->area));
+
+	/* exposure and white balance hold still while the lens sweeps */
+	if (!jc_af_scanning(&a->af)) {
+		jc_gl_stats(&a->gl, &a->cam, index, a->stats);
+		jc_ctrl_update(&a->ctrl, &a->cam, a->stats);
+		/* the sensor applies new settings a couple of frames later */
+		if (a->cam.frames % 3 == 0)
+			jc_ctrl_apply(&a->ctrl, &a->cam);
+	}
+	if (a->cam.focus_max) {
+		/* first focus once exposure has settled */
+		if (a->af.state == JC_AF_OFF && a->cam.frames >= 15)
+			jc_af_start(&a->af, &a->cam, NULL);
+		jc_af_update(&a->af, &a->cam, jc_gl_sharpness(&a->gl, &a->cam, index, a->af.roi));
+	}
+	if (++a->fps_n == 30) {
+		gint64 now = g_get_monotonic_time();
+
+		if (a->debug && a->cam.frames % 120 < 30)
+			fprintf(stderr, "exposure: %s\n", a->ctrl.info);
+
+		a->fps = 30e6f / (float)(now - a->fps_t0);
+		a->fps_t0 = now;
+		a->fps_n = 0;
+	}
+
+	if (!a->rec || !a->nv12)
+		return;
+	t = g_get_monotonic_time();
+	memcpy(a->proc.wb, a->ctrl.wb, sizeof(a->proc.wb));
+	a->proc.dgain = (float)a->ctrl.dgain;
+	if (jc_gl_video_frame(&a->gl, &a->cam, index, &a->proc, ts_us, a->nv12, &ts))
+		jc_rec_frame(a->rec, a->nv12, ts);
+	if (a->buf_fence[index])
+		glDeleteSync(a->buf_fence[index]);
+	a->buf_fence[index] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	glFlush();
+	a->t_video += (g_get_monotonic_time() - t) / 1000.0;
+}
+
+/* the driver may write into a buffer again: the gpu must be done reading it */
+static void buffer_back(int index, void *user)
+{
+	struct app *a = user;
+
+	if (!a->buf_fence[index])
+		return;
+	gtk_gl_area_make_current(GTK_GL_AREA(a->area));
+	glClientWaitSync(a->buf_fence[index], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000);
+	glDeleteSync(a->buf_fence[index]);
+	a->buf_fence[index] = NULL;
 }
 
 static gboolean on_frame(gint fd, GIOCondition cond, gpointer data)
@@ -94,6 +162,13 @@ static void stop_camera(struct app *a)
 	g_source_remove(a->fd_src);
 	a->fd_src = 0;
 	gtk_gl_area_make_current(GTK_GL_AREA(a->area));
+	for (int i = 0; i < JC_NBUF; i++) {
+		if (a->buf_fence[i])
+			glDeleteSync(a->buf_fence[i]);
+		a->buf_fence[i] = NULL;
+	}
+	a->cam.on_requeue = NULL;
+	a->cam.on_frame = NULL;
 	jc_gl_video_release(&a->gl);
 	jc_gl_release(&a->gl);
 	jc_cam_close(&a->cam);
@@ -140,6 +215,9 @@ static void start_camera(struct app *a)
 	jc_ctrl_apply(&a->ctrl, &a->cam);
 	jc_af_reset(&a->af, &a->cam);
 	memcpy(a->proc.ccm, s->ccm, sizeof(a->proc.ccm));
+	a->cam.on_frame = camera_frame;
+	a->cam.on_requeue = buffer_back;
+	a->cam.user = a;
 	a->fd_src = g_unix_fd_add(a->cam.fd, G_IO_IN, on_frame, a);
 	a->running = true;
 	show_msg(a, NULL, 0);
@@ -216,47 +294,12 @@ static gboolean render(GtkGLArea *area, GdkGLContext *ctx, gpointer data)
 		a->cam.shown = a->cam.pending;
 		a->cam.pending = -1;
 		fresh = true;
-
-		/* exposure and white balance hold still while the lens sweeps */
-		if (!jc_af_scanning(&a->af)) {
-			jc_gl_stats(&a->gl, &a->cam, a->cam.shown, a->stats);
-			jc_ctrl_update(&a->ctrl, &a->cam, a->stats);
-			/* the sensor applies new settings a couple of frames later */
-			if (a->cam.frames % 3 == 0)
-				jc_ctrl_apply(&a->ctrl, &a->cam);
-		}
-		if (a->cam.focus_max) {
-			/* first focus once exposure has settled */
-			if (a->af.state == JC_AF_OFF && a->cam.frames >= 15)
-				jc_af_start(&a->af, &a->cam, NULL);
-			jc_af_update(&a->af, &a->cam,
-				     jc_gl_sharpness(&a->gl, &a->cam, a->cam.shown, a->af.roi));
-		}
-
-		if (++a->fps_n == 30) {
-			gint64 t = g_get_monotonic_time();
-
-			a->fps = 30e6f / (float)(t - a->fps_t0);
-			a->fps_t0 = t;
-			a->fps_n = 0;
-		}
 	}
 	memcpy(a->proc.wb, a->ctrl.wb, sizeof(a->proc.wb));
 	a->proc.dgain = (float)a->ctrl.dgain;
 	a->vw = vw;
 	a->vh = vh;
 	focus_marker(a);
-
-	/* video: every new frame, with its capture time */
-	if (fresh && a->rec && a->nv12) {
-		gint64 t = g_get_monotonic_time();
-		int64_t ts;
-
-		if (jc_gl_video_frame(&a->gl, &a->cam, a->cam.shown, &a->proc,
-				      a->cam.ts[a->cam.shown], a->nv12, &ts))
-			jc_rec_frame(a->rec, a->nv12, ts);
-		a->t_video += (g_get_monotonic_time() - t) / 1000.0;
-	}
 
 	/* the shutter takes the frame that is on screen: no mode switch, no waiting */
 	if (a->photo_wanted) {

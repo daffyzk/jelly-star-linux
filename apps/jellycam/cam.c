@@ -283,6 +283,8 @@ void jc_cam_requeue(struct jc_cam *c, int index)
 		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .memory = V4L2_MEMORY_MMAP, .index = index,
 	};
 
+	if (index >= 0 && c->on_requeue)
+		c->on_requeue(index, c->user);
 	if (index >= 0 && xioctl(c->fd, VIDIOC_QBUF, &b) < 0)
 		fprintf(stderr, "jellycam: requeue %d: %s\n", index, strerror(errno));
 }
@@ -312,6 +314,8 @@ bool jc_cam_dequeue(struct jc_cam *c)
 		if (b.index < JC_NBUF)
 			c->ts[b.index] = (int64_t)b.timestamp.tv_sec * 1000000 + b.timestamp.tv_usec;
 		c->frames++;
+		if (c->on_frame && b.index < JC_NBUF)
+			c->on_frame(b.index, c->ts[b.index], c->user);
 		got = true;
 	}
 	return got;

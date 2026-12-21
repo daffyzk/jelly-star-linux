@@ -31,6 +31,10 @@ wait.
   system memory), read one frame behind, so recording costs about 3 ms a frame. Without
   `/dev/udmabuf` it falls back to `glReadPixels` (about 15 fps). Timestamps come from the
   capture time of each frame; sound is aligned to the first frame.
+- Every camera frame is processed as it is dequeued (exposure, white balance, focus, video),
+  not on the display's refresh: the preview only draws the newest one. So video keeps every
+  frame (measured 59.4 fps at 720p60, 28-30 at 1080p30) and keeps recording with the screen
+  off. A fence per camera buffer holds it back from the driver until the GPU has read it.
 - Settings (gear, top right), kept in `~/.config/jellycam/settings.ini` (commented, editable):
   - photo: aspect 4:3 / 16:9 / 1:1, full or half resolution, JPEG quality;
   - exposure: white balance (auto or presets), ISO, shutter speed, EV; for photo and video;
@@ -47,6 +51,4 @@ libdrm, ffmpeg (libavcodec with libx264) and libpulse headers.
 ## Known issues
 
 - Low light is noisy: no noise reduction.
-- 60 fps video records about 47 fps (720p): the colour pass is too slow. A cheaper video
-  debayer would fix it.
 - Colours are not calibrated (see the calibration plan in docs/bringup-log.md).

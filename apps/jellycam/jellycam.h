@@ -60,6 +60,13 @@ struct jc_cam {
 	int pending;		/* newest dequeued frame, not drawn yet (-1: none) */
 	int shown;		/* frame on screen, the gpu may still read it (-1: none) */
 	unsigned frames;
+	/*
+	 * optional hooks: on_frame sees every good frame as it is dequeued (before it can be
+	 * handed back); on_requeue runs just before a buffer goes back to the driver
+	 */
+	void (*on_frame)(int index, int64_t ts_us, void *user);
+	void (*on_requeue)(int index, void *user);
+	void *user;
 };
 
 int jc_cam_open(struct jc_cam *c, const struct jc_sensor *s, struct jc_mode m, double fps);
