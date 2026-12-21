@@ -2,11 +2,13 @@
 /*
  * jelly star camera capture: mt6789 seninf (csi-2 receiver) + camsv (raw dma)
  *
- * a raw bayer capture path for the front sensor: the sensor streams over
- * csi port 0 (wired 4d1c), seninf interface 1 decodes csi-2, seninf mux 0
- * forwards it to cam mux 5, which feeds camsv2. camsv2 writes 8-bit raw
- * to memory. no isp: libcamera's software isp
- * turns the bayer frames into pictures.
+ * raw bayer capture for both cameras, one at a time: a sensor streams over
+ * its csi port (front: port 0, 2 lanes; main: port 1, 4 lanes), the
+ * matching seninf interface decodes csi-2, seninf mux 0 forwards it to cam
+ * mux 5, which feeds camsv2. camsv2 writes raw10 in 16-bit words to memory.
+ * each camera has its own video node; they share the hardware, so only one
+ * streams at a time. no isp: libcamera's software isp turns the bayer
+ * frames into pictures.
  *
  * camsv register map (mt6789 / isp6s), from the stock kernel's few known
  * offsets plus reset values, against mediatek's isp 7.1 camsv:
@@ -54,6 +56,8 @@
 #include "mtk_cam-seninf-cammux.h"
 
 #define MAX_WIN 4
+#define MAX_PATHS 2
+
 
 /* seninf page layout (csi phy 2.0) */
 #define SENINF_IF_MUX(i)	(0x0d00 + 0x1000 * (i))
@@ -85,12 +89,15 @@
 #define SV_PAK			0x004c
 #define  SV_PAK_RAW8		136
 #define  SV_PAK_RAW10_16BIT	141
+/* pixels per clock (log2) in bits 6:5, matching the tg; found by sweeping */
+#define  SV_PAK_PIX(n)		((n) << 5)
 /* pak input width (bits 20:16); resets to 12 but the tg delivers 14-bit msb-aligned samples */
 #define SV_PAK_CON		0x02d0
 #define  SV_PAK_CON_IN_BIT(n)	((n) << 16)
 #define  SV_PAK_CON_DEFAULT	0x10
 #define SV_TG_SEN_MODE		0x0130
 #define  SV_TG_CMOS_EN		BIT(0)
+#define  SV_TG_DBL_DATA_BUS	BIT(1)	/* 2 pixels per clock */
 #define SV_TG_VF_CON		0x0134
 #define  SV_TG_VFDATA_EN	BIT(0)
 #define SV_TG_GRAB_PXL		0x0138
@@ -151,6 +158,28 @@ struct jcam_buf {
 	struct list_head list;
 };
 
+struct jcam;
+
+/* one camera: its sensor, video node and buffer queue */
+struct jcam_path {
+	struct jcam *jc;
+	const char *name;
+	struct device_node *np;		/* the sensor */
+	struct v4l2_subdev *sensor;
+	struct media_pad pad;
+	struct video_device vdev;
+	struct vb2_queue queue;
+	struct mutex lock;		/* video device and queue */
+	struct v4l2_pix_format fmt;
+	struct list_head bufs;		/* under jc->qlock */
+	struct jcam_buf *cur;
+	u32 sequence;
+	int csi_port;
+	int lanes;
+	s64 link_freq;
+	int pix;		/* log2 pixels per receiver clock */
+};
+
 struct jcam {
 	struct device *dev;
 	struct clk_bulk_data *clks;
@@ -169,24 +198,14 @@ struct jcam {
 	struct media_device mdev;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier nf;
-	struct v4l2_subdev *sensor;
-	struct media_pad pad;
-	struct video_device vdev;
-	struct vb2_queue queue;
-	struct mutex lock;		/* video device and queue */
-	struct v4l2_pix_format fmt;
+	struct jcam_path path[MAX_PATHS];
+	int npaths;
 
-	spinlock_t qlock;		/* buffer list and current buffer */
-	struct list_head bufs;
-	struct jcam_buf *cur;
-	u32 sequence;
+	spinlock_t qlock;		/* buffer lists, current buffers, active */
+	struct jcam_path *active;	/* the path streaming, if any */
 	u32 dma_errs;
-	bool streaming;
 
 	struct seninf_ctx csi;
-	int csi_port;
-	int lanes;
-	s64 link_freq;
 };
 
 static int jcam_win_show(struct seq_file *s, void *unused)
@@ -264,7 +283,7 @@ static void jcam_camsv_reset(struct jcam *jc)
 }
 
 /* seninf interface "intf" -> seninf mux 0 -> cam mux "cam_mux" */
-static void jcam_route(struct jcam *jc, int intf, int cam_mux, u32 w, u32 h, u32 dt)
+static void jcam_route(struct jcam *jc, int intf, int cam_mux, u32 w, u32 h, u32 dt, int pix)
 {
 	void __iomem *base = jc->seninf;
 	void __iomem *mux = base + SENINF_IF_MUX(0);
@@ -276,7 +295,7 @@ static void jcam_route(struct jcam *jc, int intf, int cam_mux, u32 w, u32 h, u32
 
 	SENINF_BITS(mux, SENINF_MUX_CTRL_0, SENINF_MUX_EN, 1);
 	SENINF_BITS(mux, SENINF_MUX_CTRL_1, RG_SENINF_MUX_SRC_SEL, MUX_SRC_MIPI);
-	SENINF_BITS(mux, SENINF_MUX_CTRL_1, RG_SENINF_MUX_PIX_MODE_SEL, 0);
+	SENINF_BITS(mux, SENINF_MUX_CTRL_1, RG_SENINF_MUX_PIX_MODE_SEL, pix);
 	SENINF_BITS(mux, SENINF_MUX_OPT, RG_SENINF_MUX_HSYNC_POL, 0);
 	SENINF_BITS(mux, SENINF_MUX_OPT, RG_SENINF_MUX_VSYNC_POL, 0);
 	writel(readl(mux + SENINF_MUX_CTRL_0) | 0x6, mux + SENINF_MUX_CTRL_0);
@@ -286,14 +305,15 @@ static void jcam_route(struct jcam *jc, int intf, int cam_mux, u32 w, u32 h, u32
 	/* pass only the image data type on virtual channel 0 */
 	writel((dt << 16) | 0x3, opt);
 	writel(readl(ctl) & ~(0xf << sh), ctl);		/* source: seninf mux 0 */
-	writel(readl(chk) & ~0x3, chk);			/* 1 pixel per clock */
+	writel((readl(chk) & ~0x3) | pix, chk);		/* pixels per clock */
 	writel((h << 16) | w, chk + 4);
 	writel(0xffffffff, cm + SENINF_CAM_MUX_IRQ_STATUS);
 	writel(BIT(cam_mux), cm + SENINF_CAM_MUX_EN);
 }
 
-static int jcam_csi_start(struct jcam *jc, u32 dt)
+static int jcam_csi_start(struct jcam_path *pa, u32 dt)
 {
+	struct jcam *jc = pa->jc;
 	struct seninf_ctx *ctx = &jc->csi;
 	void __iomem *csi2;
 	int bpp = 10;
@@ -301,12 +321,12 @@ static int jcam_csi_start(struct jcam *jc, u32 dt)
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->dev = jc->dev;
 	mtk_cam_seninf_init_iomem(ctx, jc->seninf, jc->mipi_rx);
-	if (mtk_cam_seninf_init_port(ctx, jc->csi_port))
+	if (mtk_cam_seninf_init_port(ctx, pa->csi_port))
 		return -EINVAL;
-	ctx->num_data_lanes = jc->lanes;
+	ctx->num_data_lanes = pa->lanes;
 	ctx->bit_depth = bpp;
 	/* the phy code wants a pixel rate; derive it from the link frequency */
-	ctx->mipi_pixel_rate = div_u64((u64)jc->link_freq * 2 * jc->lanes, bpp);
+	ctx->mipi_pixel_rate = div_u64((u64)pa->link_freq * 2 * pa->lanes, bpp);
 	ctx->dphy_settle_delay_dt = SENINF_DPHY_SETTLE_DELAY_DT;
 	ctx->cphy_settle_delay_dt = SENINF_CPHY_SETTLE_DELAY_DT;
 	ctx->settle_delay_ck = SENINF_SETTLE_DELAY_CK;
@@ -342,16 +362,17 @@ static void jcam_csi_stop(struct jcam *jc)
 	writel(0, jc->seninf + SENINF_CAM_MUX_BASE + SENINF_CAM_MUX_EN);
 }
 
-static void jcam_camsv_start(struct jcam *jc, dma_addr_t addr)
+static void jcam_camsv_start(struct jcam_path *pa, dma_addr_t addr)
 {
+	struct jcam *jc = pa->jc;
 	void __iomem *sv = jc->camsv;
-	const struct jcam_fmt *f = jcam_find_fourcc(jc->fmt.pixelformat);
-	u32 w = jc->fmt.width, h = jc->fmt.height;
+	const struct jcam_fmt *f = jcam_find_fourcc(pa->fmt.pixelformat);
+	u32 w = pa->fmt.width, h = pa->fmt.height;
 
 	jcam_camsv_reset(jc);
 	writel(0, sv + SV_TG_SEN_MODE);
 	writel(SV_MOD_TG_EN | SV_MOD_PAK_EN | SV_MOD_IMGO_EN, sv + SV_MODULE_EN);
-	writel(f->pak, sv + SV_PAK);
+	writel(f->pak | SV_PAK_PIX(pa->pix), sv + SV_PAK);
 	writel(SV_PAK_CON_IN_BIT(14) | SV_PAK_CON_DEFAULT, sv + SV_PAK_CON);
 	writel(f->fmt_sel, sv + SV_FMT_SEL);
 	writel(SV_INT_PASS1_DON | SV_INT_DMA_ERR, sv + SV_INT_EN);
@@ -361,10 +382,10 @@ static void jcam_camsv_start(struct jcam *jc, dma_addr_t addr)
 	writel(lower_32_bits(addr), sv + SV_IMGO_BASE);
 	writel(w * f->bpp - 1, sv + SV_IMGO_XSIZE);
 	writel(h - 1, sv + SV_IMGO_YSIZE);
-	writel(jc->fmt.bytesperline, sv + SV_IMGO_STRIDE);
+	writel(pa->fmt.bytesperline, sv + SV_IMGO_STRIDE);
 	writel(0, sv + SV_FBC_IMGO_CTL1);
 	readl(sv + SV_INT_STATUS);
-	writel(SV_TG_CMOS_EN, sv + SV_TG_SEN_MODE);
+	writel(SV_TG_CMOS_EN | (pa->pix ? SV_TG_DBL_DATA_BUS : 0), sv + SV_TG_SEN_MODE);
 	writel(SV_TG_VFDATA_EN, sv + SV_TG_VF_CON);
 }
 
@@ -382,34 +403,40 @@ static irqreturn_t jcam_irq(int irq, void *data)
 {
 	struct jcam *jc = data;
 	struct jcam_buf *done = NULL, *next;
+	struct jcam_path *pa;
 	u32 st = readl(jc->camsv + SV_INT_STATUS);	/* read clears */
+	u32 seq = 0;
 
 	if (!st)
 		return IRQ_NONE;
-	if (st & SV_INT_DMA_ERR)
+	if (st & SV_INT_DMA_ERR) {
+		/* a dma error repeats on every clock: count it, then mask it for this stream */
 		jc->dma_errs++;
+		writel(SV_INT_PASS1_DON, jc->camsv + SV_INT_EN);
+	}
 	if (!(st & SV_INT_PASS1_DON))
 		return IRQ_HANDLED;
 
 	spin_lock(&jc->qlock);
-	if (jc->streaming && jc->cur) {
-		next = list_first_entry_or_null(&jc->bufs, struct jcam_buf, list);
+	pa = jc->active;
+	if (pa && pa->cur) {
+		next = list_first_entry_or_null(&pa->bufs, struct jcam_buf, list);
 		if (next) {
 			/* the frame just ended: point the dma at the next buffer */
 			list_del(&next->list);
 			writel(lower_32_bits(vb2_dma_contig_plane_dma_addr(&next->vb.vb2_buf, 0)),
 			       jc->camsv + SV_IMGO_BASE);
-			done = jc->cur;
-			jc->cur = next;
+			done = pa->cur;
+			pa->cur = next;
 		}
 		/* without a free buffer the current one is overwritten (frame dropped) */
-		jc->sequence++;
+		seq = pa->sequence++;
 	}
 	spin_unlock(&jc->qlock);
 
 	if (done) {
 		done->vb.vb2_buf.timestamp = ktime_get_ns();
-		done->vb.sequence = jc->sequence - 1;
+		done->vb.sequence = seq;
 		done->vb.field = V4L2_FIELD_NONE;
 		vb2_buffer_done(&done->vb.vb2_buf, VB2_BUF_STATE_DONE);
 	}
@@ -466,76 +493,76 @@ static const struct dev_pm_ops jcam_pm_ops = {
 static int jcam_queue_setup(struct vb2_queue *q, unsigned int *nbufs, unsigned int *nplanes,
 			    unsigned int sizes[], struct device *alloc_devs[])
 {
-	struct jcam *jc = vb2_get_drv_priv(q);
+	struct jcam_path *pa = vb2_get_drv_priv(q);
 
 	if (*nplanes)
-		return sizes[0] < jc->fmt.sizeimage ? -EINVAL : 0;
+		return sizes[0] < pa->fmt.sizeimage ? -EINVAL : 0;
 	*nplanes = 1;
-	sizes[0] = jc->fmt.sizeimage;
+	sizes[0] = pa->fmt.sizeimage;
 	return 0;
 }
 
 static int jcam_buf_prepare(struct vb2_buffer *vb)
 {
-	struct jcam *jc = vb2_get_drv_priv(vb->vb2_queue);
+	struct jcam_path *pa = vb2_get_drv_priv(vb->vb2_queue);
 
-	if (vb2_plane_size(vb, 0) < jc->fmt.sizeimage)
+	if (vb2_plane_size(vb, 0) < pa->fmt.sizeimage)
 		return -EINVAL;
 	/* camsv takes 32-bit addresses; the larbs bypass the iommu */
 	if (upper_32_bits(vb2_dma_contig_plane_dma_addr(vb, 0)))
 		return -EINVAL;
-	vb2_set_plane_payload(vb, 0, jc->fmt.sizeimage);
+	vb2_set_plane_payload(vb, 0, pa->fmt.sizeimage);
 	return 0;
 }
 
 static void jcam_buf_queue(struct vb2_buffer *vb)
 {
-	struct jcam *jc = vb2_get_drv_priv(vb->vb2_queue);
+	struct jcam_path *pa = vb2_get_drv_priv(vb->vb2_queue);
 	struct jcam_buf *buf = container_of(to_vb2_v4l2_buffer(vb), struct jcam_buf, vb);
 	unsigned long flags;
 
-	spin_lock_irqsave(&jc->qlock, flags);
-	list_add_tail(&buf->list, &jc->bufs);
-	spin_unlock_irqrestore(&jc->qlock, flags);
+	spin_lock_irqsave(&pa->jc->qlock, flags);
+	list_add_tail(&buf->list, &pa->bufs);
+	spin_unlock_irqrestore(&pa->jc->qlock, flags);
 }
 
-static void jcam_return_all(struct jcam *jc, enum vb2_buffer_state state)
+static void jcam_return_all(struct jcam_path *pa, enum vb2_buffer_state state)
 {
 	struct jcam_buf *buf, *tmp;
 	unsigned long flags;
 
-	spin_lock_irqsave(&jc->qlock, flags);
-	if (jc->cur) {
-		vb2_buffer_done(&jc->cur->vb.vb2_buf, state);
-		jc->cur = NULL;
+	spin_lock_irqsave(&pa->jc->qlock, flags);
+	if (pa->cur) {
+		vb2_buffer_done(&pa->cur->vb.vb2_buf, state);
+		pa->cur = NULL;
 	}
-	list_for_each_entry_safe(buf, tmp, &jc->bufs, list) {
+	list_for_each_entry_safe(buf, tmp, &pa->bufs, list) {
 		list_del(&buf->list);
 		vb2_buffer_done(&buf->vb.vb2_buf, state);
 	}
-	spin_unlock_irqrestore(&jc->qlock, flags);
+	spin_unlock_irqrestore(&pa->jc->qlock, flags);
 }
 
-static int jcam_sensor_check(struct jcam *jc, u32 *dt)
+static int jcam_sensor_check(struct jcam_path *pa, u32 *dt)
 {
 	struct v4l2_subdev_format sfmt = {
 		.which = V4L2_SUBDEV_FORMAT_ACTIVE,
 		.pad = 0,
 	};
-	const struct jcam_fmt *f = jcam_find_fourcc(jc->fmt.pixelformat);
+	const struct jcam_fmt *f = jcam_find_fourcc(pa->fmt.pixelformat);
 	struct v4l2_subdev_state *state;
 	int ret;
 
-	state = v4l2_subdev_lock_and_get_active_state(jc->sensor);
-	ret = v4l2_subdev_call(jc->sensor, pad, get_fmt, state, &sfmt);
+	state = v4l2_subdev_lock_and_get_active_state(pa->sensor);
+	ret = v4l2_subdev_call(pa->sensor, pad, get_fmt, state, &sfmt);
 	v4l2_subdev_unlock_state(state);
 	if (ret)
 		return ret;
-	if (sfmt.format.width != jc->fmt.width || sfmt.format.height != jc->fmt.height ||
+	if (sfmt.format.width != pa->fmt.width || sfmt.format.height != pa->fmt.height ||
 	    !f || sfmt.format.code != f->code) {
-		dev_dbg(jc->dev, "sensor %ux%u %04x vs video %ux%u %.4s\n",
+		dev_dbg(pa->jc->dev, "sensor %ux%u %04x vs video %ux%u %.4s\n",
 			sfmt.format.width, sfmt.format.height, sfmt.format.code,
-			jc->fmt.width, jc->fmt.height, (char *)&jc->fmt.pixelformat);
+			pa->fmt.width, pa->fmt.height, (char *)&pa->fmt.pixelformat);
 		return -EPIPE;
 	}
 	*dt = f->dt;
@@ -544,88 +571,103 @@ static int jcam_sensor_check(struct jcam *jc, u32 *dt)
 
 static int jcam_start_streaming(struct vb2_queue *q, unsigned int count)
 {
-	struct jcam *jc = vb2_get_drv_priv(q);
+	struct jcam_path *pa = vb2_get_drv_priv(q);
+	struct jcam *jc = pa->jc;
 	struct v4l2_ctrl *ctrl;
 	struct jcam_buf *first;
 	unsigned long flags;
 	u32 dt;
 	int ret;
 
-	if (!jc->sensor) {
+	if (!pa->sensor) {
 		ret = -ENODEV;
 		goto err_return;
 	}
-	ret = jcam_sensor_check(jc, &dt);
+	ret = jcam_sensor_check(pa, &dt);
 	if (ret)
 		goto err_return;
 
-	ctrl = v4l2_ctrl_find(jc->sensor->ctrl_handler, V4L2_CID_LINK_FREQ);
+	ctrl = v4l2_ctrl_find(pa->sensor->ctrl_handler, V4L2_CID_LINK_FREQ);
 	if (ctrl) {
 		struct v4l2_querymenu qm = { .id = V4L2_CID_LINK_FREQ,
 					     .index = v4l2_ctrl_g_ctrl(ctrl) };
 
-		if (!v4l2_querymenu(jc->sensor->ctrl_handler, &qm))
-			jc->link_freq = qm.value;
+		if (!v4l2_querymenu(pa->sensor->ctrl_handler, &qm))
+			pa->link_freq = qm.value;
 	}
 
-	ret = video_device_pipeline_alloc_start(&jc->vdev);
-	if (ret)
+	/* one camera at a time: they share the receiver and camsv2 */
+	spin_lock_irqsave(&jc->qlock, flags);
+	if (jc->active) {
+		spin_unlock_irqrestore(&jc->qlock, flags);
+		ret = -EBUSY;
 		goto err_return;
+	}
+	first = list_first_entry(&pa->bufs, struct jcam_buf, list);
+	list_del(&first->list);
+	pa->cur = first;
+	pa->sequence = 0;
+	jc->dma_errs = 0;
+	jc->active = pa;
+	spin_unlock_irqrestore(&jc->qlock, flags);
+
+	ret = video_device_pipeline_alloc_start(&pa->vdev);
+	if (ret)
+		goto err_active;
 
 	ret = pm_runtime_resume_and_get(jc->dev);
 	if (ret)
 		goto err_pipe;
 
-	spin_lock_irqsave(&jc->qlock, flags);
-	first = list_first_entry(&jc->bufs, struct jcam_buf, list);
-	list_del(&first->list);
-	jc->cur = first;
-	jc->sequence = 0;
-	jc->dma_errs = 0;
-	jc->streaming = true;
-	spin_unlock_irqrestore(&jc->qlock, flags);
-
-	ret = jcam_csi_start(jc, dt);
+	ret = jcam_csi_start(pa, dt);
 	if (ret)
 		goto err_pm;
-	jcam_route(jc, jc->csi.seninfIdx, CAMSV2_CAM_MUX, jc->fmt.width, jc->fmt.height, dt);
-	jcam_camsv_start(jc, vb2_dma_contig_plane_dma_addr(&first->vb.vb2_buf, 0));
+	/*
+	 * the seninf clock runs at 312 mhz (above that the camsv side fails,
+	 * checked on the phone): links faster than that move two pixels per clock
+	 */
+	pa->pix = div_u64((u64)pa->link_freq * 2 * pa->lanes, 10) > 300000000 ? 1 : 0;
+	jcam_route(jc, jc->csi.seninfIdx, CAMSV2_CAM_MUX, pa->fmt.width, pa->fmt.height, dt, pa->pix);
+	jcam_camsv_start(pa, vb2_dma_contig_plane_dma_addr(&first->vb.vb2_buf, 0));
 
-	ret = v4l2_subdev_enable_streams(jc->sensor, 0, BIT(0));
+	ret = v4l2_subdev_enable_streams(pa->sensor, 0, BIT(0));
 	if (ret)
 		goto err_hw;
 	return 0;
 
 err_hw:
 	jcam_camsv_stop(jc);
+	synchronize_irq(jc->irq);
 	jcam_csi_stop(jc);
 err_pm:
-	spin_lock_irqsave(&jc->qlock, flags);
-	jc->streaming = false;
-	spin_unlock_irqrestore(&jc->qlock, flags);
 	pm_runtime_put(jc->dev);
 err_pipe:
-	video_device_pipeline_stop(&jc->vdev);
+	video_device_pipeline_stop(&pa->vdev);
+err_active:
+	spin_lock_irqsave(&jc->qlock, flags);
+	jc->active = NULL;
+	spin_unlock_irqrestore(&jc->qlock, flags);
 err_return:
-	jcam_return_all(jc, VB2_BUF_STATE_QUEUED);
+	jcam_return_all(pa, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
 
 static void jcam_stop_streaming(struct vb2_queue *q)
 {
-	struct jcam *jc = vb2_get_drv_priv(q);
+	struct jcam_path *pa = vb2_get_drv_priv(q);
+	struct jcam *jc = pa->jc;
 	unsigned long flags;
 
-	v4l2_subdev_disable_streams(jc->sensor, 0, BIT(0));
-	spin_lock_irqsave(&jc->qlock, flags);
-	jc->streaming = false;
-	spin_unlock_irqrestore(&jc->qlock, flags);
+	v4l2_subdev_disable_streams(pa->sensor, 0, BIT(0));
 	jcam_camsv_stop(jc);
 	synchronize_irq(jc->irq);
+	spin_lock_irqsave(&jc->qlock, flags);
+	jc->active = NULL;
+	spin_unlock_irqrestore(&jc->qlock, flags);
 	jcam_csi_stop(jc);
 	pm_runtime_put(jc->dev);
-	video_device_pipeline_stop(&jc->vdev);
-	jcam_return_all(jc, VB2_BUF_STATE_ERROR);
+	video_device_pipeline_stop(&pa->vdev);
+	jcam_return_all(pa, VB2_BUF_STATE_ERROR);
 	if (jc->dma_errs)
 		dev_dbg(jc->dev, "%u dma error interrupts\n", jc->dma_errs);
 }
@@ -643,7 +685,9 @@ static const struct vb2_ops jcam_vb2_ops = {
 static int jcam_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
 {
 	strscpy(cap->driver, "jelly-cam", sizeof(cap->driver));
-	strscpy(cap->card, "Jelly Star camera", sizeof(cap->card));
+	struct jcam_path *pa = video_drvdata(file);
+
+	snprintf(cap->card, sizeof(cap->card), "Jelly Star %s camera", pa->name);
 	return 0;
 }
 
@@ -664,9 +708,9 @@ static int jcam_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
 
 static int jcam_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct jcam *jc = video_drvdata(file);
+	struct jcam_path *pa = video_drvdata(file);
 
-	f->fmt.pix = jc->fmt;
+	f->fmt.pix = pa->fmt;
 	return 0;
 }
 
@@ -678,12 +722,12 @@ static int jcam_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 
 static int jcam_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 {
-	struct jcam *jc = video_drvdata(file);
+	struct jcam_path *pa = video_drvdata(file);
 
-	if (vb2_is_busy(&jc->queue))
+	if (vb2_is_busy(&pa->queue))
 		return -EBUSY;
 	jcam_fill_fmt(&f->fmt.pix);
-	jc->fmt = f->fmt.pix;
+	pa->fmt = f->fmt.pix;
 	return 0;
 }
 
@@ -740,85 +784,99 @@ static const struct media_entity_operations jcam_entity_ops = {
 	.link_validate = jcam_link_validate,
 };
 
-static int jcam_video_register(struct jcam *jc)
+static int jcam_video_register(struct jcam_path *pa)
 {
-	struct video_device *vdev = &jc->vdev;
-	struct vb2_queue *q = &jc->queue;
+	struct jcam *jc = pa->jc;
+	struct video_device *vdev = &pa->vdev;
+	struct vb2_queue *q = &pa->queue;
 	int ret;
 
-	mutex_init(&jc->lock);
-	spin_lock_init(&jc->qlock);
-	INIT_LIST_HEAD(&jc->bufs);
+	mutex_init(&pa->lock);
+	INIT_LIST_HEAD(&pa->bufs);
 
-	jc->fmt.pixelformat = V4L2_PIX_FMT_SRGGB10;
-	jc->fmt.width = 640;
-	jc->fmt.height = 480;
-	jcam_fill_fmt(&jc->fmt);
+	pa->fmt.pixelformat = V4L2_PIX_FMT_SRGGB10;
+	pa->fmt.width = 640;
+	pa->fmt.height = 480;
+	jcam_fill_fmt(&pa->fmt);
 
 	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	q->io_modes = VB2_MMAP | VB2_DMABUF;
-	q->drv_priv = jc;
+	q->drv_priv = pa;
 	q->buf_struct_size = sizeof(struct jcam_buf);
 	q->ops = &jcam_vb2_ops;
 	q->mem_ops = &vb2_dma_contig_memops;
 	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
-	q->lock = &jc->lock;
+	q->lock = &pa->lock;
 	q->min_queued_buffers = 2;
 	q->dev = jc->dev;
 	ret = vb2_queue_init(q);
 	if (ret)
 		return ret;
 
-	jc->pad.flags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
+	pa->pad.flags = MEDIA_PAD_FL_SINK | MEDIA_PAD_FL_MUST_CONNECT;
 	vdev->entity.ops = &jcam_entity_ops;
-	ret = media_entity_pads_init(&vdev->entity, 1, &jc->pad);
+	ret = media_entity_pads_init(&vdev->entity, 1, &pa->pad);
 	if (ret)
 		return ret;
 
-	strscpy(vdev->name, "jelly-cam capture", sizeof(vdev->name));
+	snprintf(vdev->name, sizeof(vdev->name), "jelly-cam %s", pa->name);
 	vdev->fops = &jcam_fops;
 	vdev->ioctl_ops = &jcam_ioctl_ops;
 	vdev->v4l2_dev = &jc->v4l2_dev;
 	vdev->queue = q;
-	vdev->lock = &jc->lock;
+	vdev->lock = &pa->lock;
 	vdev->release = video_device_release_empty;
 	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_IO_MC;
 	vdev->vfl_dir = VFL_DIR_RX;
-	video_set_drvdata(vdev, jc);
+	video_set_drvdata(vdev, pa);
 	return video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+}
+
+static struct jcam_path *jcam_path_of(struct jcam *jc, struct v4l2_subdev *sd)
+{
+	int i;
+
+	for (i = 0; i < jc->npaths; i++)
+		if (sd->fwnode == of_fwnode_handle(jc->path[i].np))
+			return &jc->path[i];
+	return NULL;
 }
 
 static int jcam_nf_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *sd,
 			 struct v4l2_async_connection *asc)
 {
 	struct jcam *jc = container_of(nf, struct jcam, nf);
+	struct jcam_path *pa = jcam_path_of(jc, sd);
 	int pad, ret;
 
+	if (!pa)
+		return -EINVAL;
 	pad = media_entity_get_fwnode_pad(&sd->entity, sd->fwnode, MEDIA_PAD_FL_SOURCE);
 	if (pad < 0)
 		pad = 0;
-	ret = media_create_pad_link(&sd->entity, pad, &jc->vdev.entity, 0,
+	ret = media_create_pad_link(&sd->entity, pad, &pa->vdev.entity, 0,
 				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
 	if (ret)
 		return ret;
-	jc->sensor = sd;
-	dev_info(jc->dev, "sensor %s bound\n", sd->name);
-	return 0;
+	pa->sensor = sd;
+	dev_info(jc->dev, "%s sensor %s bound\n", pa->name, sd->name);
+	/* each sensor gets its node as it binds: one missing must not hide the other */
+	return v4l2_device_register_subdev_nodes(&jc->v4l2_dev);
 }
 
 static void jcam_nf_unbind(struct v4l2_async_notifier *nf, struct v4l2_subdev *sd,
 			   struct v4l2_async_connection *asc)
 {
 	struct jcam *jc = container_of(nf, struct jcam, nf);
+	struct jcam_path *pa = jcam_path_of(jc, sd);
 
-	jc->sensor = NULL;
+	if (pa)
+		pa->sensor = NULL;
 }
 
 static int jcam_nf_complete(struct v4l2_async_notifier *nf)
 {
-	struct jcam *jc = container_of(nf, struct jcam, nf);
-
-	return v4l2_device_register_subdev_nodes(&jc->v4l2_dev);
+	return 0;
 }
 
 static const struct v4l2_async_notifier_operations jcam_nf_ops = {
@@ -827,43 +885,52 @@ static const struct v4l2_async_notifier_operations jcam_nf_ops = {
 	.complete = jcam_nf_complete,
 };
 
-/* the sensor endpoint gives the lane count; the port is fixed (csi0, 4d1c) */
-static int jcam_parse_sensor(struct jcam *jc, struct device_node **sensor)
+/* the cameras, by sensor: name and csi port */
+static const struct {
+	const char *compat;
+	const char *name;
+	int port;
+} jcam_sensors[] = {
+	{ "sony,imx219", "front", CSI_PORT_0 },
+	{ "samsung,s5kgm2", "main", CSI_PORT_1 },
+};
+
+/* the sensor endpoint gives the lane count and link frequency */
+static int jcam_parse_sensor(struct jcam_path *pa, struct device_node *np)
 {
 	struct v4l2_fwnode_endpoint ep = { .bus_type = V4L2_MBUS_CSI2_DPHY };
 	struct fwnode_handle *epn;
-	struct device_node *np;
 	int ret;
 
-	np = of_find_compatible_node(NULL, NULL, "sony,imx219");
-	if (!np || !of_device_is_available(np)) {
-		of_node_put(np);
-		return -ENODEV;
-	}
 	epn = fwnode_graph_get_next_endpoint(of_fwnode_handle(np), NULL);
-	if (!epn) {
-		of_node_put(np);
+	if (!epn)
 		return -EINVAL;
-	}
 	ret = v4l2_fwnode_endpoint_alloc_parse(epn, &ep);
 	fwnode_handle_put(epn);
-	if (ret) {
-		of_node_put(np);
+	if (ret)
 		return ret;
-	}
-	jc->lanes = ep.bus.mipi_csi2.num_data_lanes;
-	jc->link_freq = ep.nr_of_link_frequencies ? ep.link_frequencies[0] : 456000000;
+	pa->lanes = ep.bus.mipi_csi2.num_data_lanes;
+	pa->link_freq = ep.nr_of_link_frequencies ? ep.link_frequencies[0] : 456000000;
 	v4l2_fwnode_endpoint_free(&ep);
-	jc->csi_port = CSI_PORT_0;
-	*sensor = np;
 	return 0;
+}
+
+static void jcam_put_paths(struct jcam *jc)
+{
+	int i;
+
+	for (i = 0; i < jc->npaths; i++) {
+		if (video_is_registered(&jc->path[i].vdev))
+			video_unregister_device(&jc->path[i].vdev);
+		of_node_put(jc->path[i].np);
+	}
 }
 
 static int jcam_v4l2_init(struct jcam *jc)
 {
 	struct v4l2_async_connection *asc;
 	struct device_node *np;
-	int ret;
+	int i, ret;
 
 	jc->mdev.dev = jc->dev;
 	strscpy(jc->mdev.model, "Jelly Star camera", sizeof(jc->mdev.model));
@@ -872,25 +939,44 @@ static int jcam_v4l2_init(struct jcam *jc)
 	ret = v4l2_device_register(jc->dev, &jc->v4l2_dev);
 	if (ret)
 		goto err_mdev;
-
-	ret = jcam_video_register(jc);
-	if (ret)
-		goto err_v4l2;
-
-	ret = jcam_parse_sensor(jc, &np);
-	if (ret)
-		goto err_vdev;
 	v4l2_async_nf_init(&jc->nf, &jc->v4l2_dev);
 	jc->nf.ops = &jcam_nf_ops;
-	asc = v4l2_async_nf_add_fwnode(&jc->nf, of_fwnode_handle(np), struct v4l2_async_connection);
-	of_node_put(np);
-	if (IS_ERR(asc)) {
-		ret = PTR_ERR(asc);
-		goto err_nf;
+
+	for (i = 0; i < ARRAY_SIZE(jcam_sensors); i++) {
+		struct jcam_path *pa = &jc->path[jc->npaths];
+
+		np = of_find_compatible_node(NULL, NULL, jcam_sensors[i].compat);
+		if (!np || !of_device_is_available(np)) {
+			of_node_put(np);
+			continue;
+		}
+		pa->jc = jc;
+		pa->np = np;
+		pa->name = jcam_sensors[i].name;
+		pa->csi_port = jcam_sensors[i].port;
+		jc->npaths++;
+		ret = jcam_parse_sensor(pa, np);
+		if (!ret)
+			ret = jcam_video_register(pa);
+		if (ret)
+			goto err_paths;
+		asc = v4l2_async_nf_add_fwnode(&jc->nf, of_fwnode_handle(np),
+					       struct v4l2_async_connection);
+		if (IS_ERR(asc)) {
+			ret = PTR_ERR(asc);
+			goto err_paths;
+		}
+		dev_info(jc->dev, "%s camera: %s, csi port %d, %d lanes\n",
+			 pa->name, video_device_node_name(&pa->vdev), pa->csi_port, pa->lanes);
 	}
+	if (!jc->npaths) {
+		ret = -ENODEV;
+		goto err_paths;
+	}
+
 	ret = v4l2_async_nf_register(&jc->nf);
 	if (ret)
-		goto err_nf;
+		goto err_paths;
 
 	ret = media_device_register(&jc->mdev);
 	if (ret)
@@ -899,11 +985,9 @@ static int jcam_v4l2_init(struct jcam *jc)
 
 err_nf_unreg:
 	v4l2_async_nf_unregister(&jc->nf);
-err_nf:
+err_paths:
 	v4l2_async_nf_cleanup(&jc->nf);
-err_vdev:
-	video_unregister_device(&jc->vdev);
-err_v4l2:
+	jcam_put_paths(jc);
 	v4l2_device_unregister(&jc->v4l2_dev);
 err_mdev:
 	media_device_cleanup(&jc->mdev);
@@ -915,7 +999,7 @@ static void jcam_v4l2_cleanup(struct jcam *jc)
 	media_device_unregister(&jc->mdev);
 	v4l2_async_nf_unregister(&jc->nf);
 	v4l2_async_nf_cleanup(&jc->nf);
-	video_unregister_device(&jc->vdev);
+	jcam_put_paths(jc);
 	v4l2_device_unregister(&jc->v4l2_dev);
 	media_device_cleanup(&jc->mdev);
 }
@@ -968,6 +1052,7 @@ static int jcam_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	jc->dev = dev;
 	platform_set_drvdata(pdev, jc);
+	spin_lock_init(&jc->qlock);
 
 	for (i = 0; i < MAX_WIN; i++) {
 		struct resource *r = platform_get_resource(pdev, IORESOURCE_MEM, i);
@@ -1040,8 +1125,6 @@ static int jcam_probe(struct platform_device *pdev)
 		debugfs_create_file(jc->win[i].name, 0400, jc->dir, &jc->win[i], &jcam_win_fops);
 	debugfs_create_u32("dma_errors", 0400, jc->dir, &jc->dma_errs);
 
-	dev_info(dev, "registered %s, csi port %d, %d lanes\n",
-		 video_device_node_name(&jc->vdev), jc->csi_port, jc->lanes);
 	return 0;
 }
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=Jelly Star GPS: NMEA on /run/jelly-gnss/nmea.sock (stock gps hal driven by jelly-gnss)
+ConditionPathExists=/opt/android-gnss/vendor/bin/jelly-gnss
+BindsTo=jelly-mnld.service
+After=jelly-mnld.service
+
+[Service]
+Type=simple
+Environment=LD_PRELOAD=/vendor/lib64/jelly/propstub.so
+Environment=LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/vndk:/system/lib64
+ExecStartPre=/usr/lib/jelly/jelly-gnss-root
+ExecStart=/usr/bin/chroot /opt/android-gnss /vendor/bin/jelly-gnss /run/jelly-gnss/nmea.sock
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

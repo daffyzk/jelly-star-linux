@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: CC0-1.0
+%YAML 1.1
+---
+# jelly star main camera (samsung s5kgm2). black level measured on the
+# phone (64 at 10 bits). the colour matrices are borrowed from the front
+# camera's file (libcamera's raspberry pi imx219 tuning) until this module
+# is calibrated: no s5kgm2 tuning is published.
+version: 1
+algorithms:
+  - BlackLevel:
+      blackLevel: 4096
+  - Awb:
+  - Ccm:
+      ccms:
+        - ct: 2860
+          ccm: [ 2.121, -0.525, -0.596,
+                -0.853,  2.804, -0.951,
+                -0.269, -1.148,  2.417 ]
+        - ct: 3603
+          ccm: [ 2.186, -0.661, -0.525,
+                -0.778,  2.695, -0.916,
+                -0.252, -0.831,  2.083 ]
+        - ct: 4650
+          ccm: [ 2.182, -0.709, -0.473,
+                -0.702,  2.764, -1.062,
+                -0.252, -0.720,  1.971 ]
+        - ct: 5858
+          ccm: [ 2.324, -0.884, -0.440,
+                -0.638,  2.583, -0.945,
+                -0.285, -0.541,  1.827 ]
+  - Adjust:
+  - Agc:
+...

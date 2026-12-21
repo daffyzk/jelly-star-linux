@@ -1,0 +1,16 @@
+# android system properties the mediatek gnss daemon reads, values as on the stock firmware.
+# served to it by propstub.so from /etc/props in its chroot.
+ro.hardware=mt6789
+ro.boot.hardware=mt6789
+ro.boot.slot_suffix=_a
+ro.board.platform=mt6789
+ro.build.type=user
+ro.product.first_api_level=31
+ro.vendor.mtk_gps_support=1
+ro.vendor.mtk_log_hide_gps=0
+persist.vendor.connsys.chipid=0x6789
+vendor.connsys.driver.ready=yes
+vendor.connsys.adie.chipid=0x6631
+vendor.gps.clock.type=21
+vendor.gps.gps.version=0x6789
+vendor.service.nvram_init=Ready

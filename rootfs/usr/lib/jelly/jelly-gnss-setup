@@ -1,0 +1,31 @@
+#!/bin/sh
+# one-time gps setup, as root on the phone: build /opt/android-gnss from this phone's own stock
+# vendor_a and system_a (inside the super partition), then add our programs to it.
+# the result holds unihertz, mediatek and google binaries: keep it on the phone (docs/gnss.md).
+set -e
+d=/usr/lib/jelly/gnss
+R=/opt/android-gnss
+w=$(mktemp -d /var/tmp/jelly-gnss.XXXXXX)
+trap 'rm -rf "$w"' EXIT
+for p in vendor_a system_a; do
+	echo "extracting $p"
+	python3 $d/lpextract.py /dev/disk/by-partlabel/super $p "$w/$p.img"
+done
+systemctl stop jelly-gnss jelly-mnld 2>/dev/null || true
+# unmount everything below the root (innermost first), including the read-only nvdata
+# mount, and never let rm cross into another filesystem
+if [ -d $R ]; then
+	below() { awk -v r="$R/" 'index($2, r) == 1 { print $2 }' /proc/mounts | sort -r; }
+	below | while read -r m; do umount "$m"; done
+	if [ -n "$(below)" ]; then
+		echo "still mounted below $R, not removing it" >&2
+		exit 1
+	fi
+	rm -rf --one-file-system $R
+fi
+python3 $d/build-gnss-root.py "$w" $R | tail -1
+install -D -m 755 $d/jelly-gnss $R/vendor/bin/jelly-gnss
+install -D -m 644 $d/propstub.so $R/vendor/lib64/jelly/propstub.so
+install -D -m 644 $d/props $R/etc/props
+systemctl start jelly-mnld jelly-gnss
+echo "gps ready: nmea on /run/jelly-gnss/nmea.sock"

@@ -66,9 +66,13 @@ cp -a "$out/modroot/lib/modules" "$ov/lib/"
 rel=$(ls "$ov/lib/modules")
 rm -f "$ov/lib/modules/$rel/build" "$ov/lib/modules/$rel/source"
 mkdir -p "$ov/lib/modules/$rel/extra"
-cp "$out/jelly-modules/snd-soc-jelly-audio.ko" "$out/jelly-modules/jelly_lpm.ko" "$out/jelly-modules/jelly_flash.ko" "$out/jelly-modules/jelly-cam.ko" "$out/jelly-modules/sh3001.ko" "$out/jelly-modules/st480ms.ko" "$ov/lib/modules/$rel/extra/"
+cp "$out/jelly-modules/snd-soc-jelly-audio.ko" "$out/jelly-modules/jelly_lpm.ko" "$out/jelly-modules/jelly_flash.ko" "$out/jelly-modules/jelly-cam.ko" "$out/jelly-modules/s5kgm2.ko" "$out/jelly-modules/sh3001.ko" "$out/jelly-modules/st480ms.ko" "$ov/lib/modules/$rel/extra/"
 cp "$out/jelly-modules/jelly-vcu.ko" "$out/jelly-modules/jelly-vcodec-dec.ko" "$ov/usr/lib/jelly/"
 cp "$top/tools/vcodec/logdw.py" "$ov/usr/lib/jelly/"
+# gps: jelly-gnss-setup builds the android root on the phone from these (docs/gnss.md)
+mkdir -p "$ov/usr/lib/jelly/gnss"
+cp "$top/tools/lpextract.py" "$top/tools/gnss/build-gnss-root.py" "$top/tools/gnss/props" \
+	"$out/gnss-stubs/jelly-gnss" "$out/gnss-stubs/propstub.so" "$ov/usr/lib/jelly/gnss/"
 cp "$out/jelly-modules/connsys/"*.ko "$ov/usr/lib/jelly/connsys/"
 cp "$top/private/firmware/"* "$ov/lib/firmware/"
 cp "$pubkey" "$ov/root/.ssh/authorized_keys"
@@ -76,7 +80,8 @@ cp "$pubkey" "$ov/root/.ssh/authorized_keys"
 mkdir -p "$ov/etc/systemd/system/multi-user.target.wants"
 ln -s /usr/lib/systemd/system/jelly-boot-ok.service "$ov/etc/systemd/system/multi-user.target.wants/"
 # video decoder: both units skip themselves until the android root exists (docs/video-decoder.md)
-for u in jelly-logdw jelly-vcodec; do
+# gps: both units skip themselves until jelly-gnss-setup has built the android root
+for u in jelly-logdw jelly-vcodec jelly-mnld jelly-gnss; do
 	ln -s /usr/lib/systemd/system/$u.service "$ov/etc/systemd/system/multi-user.target.wants/"
 done
 # red key: actions from ~/.config/jelly/redkey.json (docs/red-key.md), a user service

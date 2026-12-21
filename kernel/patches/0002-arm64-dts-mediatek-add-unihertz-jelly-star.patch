@@ -1,7 +1,7 @@
 Subject: arm64: dts: mediatek: add the Unihertz Jelly Star
 
 Board devicetree for the Unihertz Jelly Star (MT6789): display, touch, charger,
-gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front camera, IMU (SH3001 on spi2), compass (ST480MS on i2c1).
+gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front and main cameras (IMX219 on i2c4, S5KGM2 on i2c8), IMU (SH3001 on spi2), compass (ST480MS on i2c1).
 Also labels the VDEC power domain in mt6789.dtsi.
 ---
 --- a/arch/arm64/boot/dts/mediatek/Makefile
@@ -27,7 +27,7 @@ Also labels the VDEC power domain in mt6789.dtsi.
  						         <&vdecsys CLK_VDE2_VDEC_CKEN>,
 --- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
-@@ -0,0 +1,1395 @@
+@@ -0,0 +1,1462 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Unihertz Jelly Star (MT6789 / Helio G99), stage A bring-up.
@@ -1318,6 +1318,26 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		startup-delay-us = <1000>;
 +	};
 +
++	cam_main_vcama: regulator-cam-main-vcama {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-main-vcama";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		gpio = <&pio 34 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <1000>;
++	};
++
++	cam_main_vcamd: regulator-cam-main-vcamd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-main-vcamd";
++		regulator-min-microvolt = <1100000>;
++		regulator-max-microvolt = <1100000>;
++		gpio = <&pio 35 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <1000>;
++	};
++
 +	/*
 +	 * raw capture path (kernel/modules/jelly-cam): seninf csi-2 receiver,
 +	 * its analog phy, camsv2 raw dma and the camsys clock block. register
@@ -1346,6 +1366,19 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +			 <&topckgen CLK_TOP_SENINF1_SEL>,
 +			 <&topckgen CLK_TOP_SENINF2_SEL>,
 +			 <&topckgen CLK_TOP_SENINF3_SEL>;
++		/*
++		 * seninf clocks at 312 mhz: from 392 mhz up the camsv side drops
++		 * frames with dma errors (measured); the main sensor's 385
++		 * mpixel/s lines go two pixels per clock instead
++		 */
++		assigned-clocks = <&topckgen CLK_TOP_SENINF_SEL>,
++				  <&topckgen CLK_TOP_SENINF1_SEL>,
++				  <&topckgen CLK_TOP_SENINF2_SEL>,
++				  <&topckgen CLK_TOP_SENINF3_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_D4_D2>,
++					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>,
++					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>,
++					 <&topckgen CLK_TOP_UNIVPLL_D4_D2>;
 +	};
 +};
 +
@@ -1365,6 +1398,13 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		gpios = <15 GPIO_ACTIVE_HIGH>;
 +		output-high;
 +		line-name = "cam-front-pdn";
++	};
++
++	cam_main_pins: cam-main-pins {
++		pins-mclk {
++			pinmux = <PINMUX_GPIO128__FUNC_CMMCLK2>;
++			drive-strength = <4>;
++		};
 +	};
 +
 +	cam_front_pins: cam-front-pins {
@@ -1422,4 +1462,31 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +&i2c8 {
 +	clock-frequency = <400000>;
 +	status = "okay";
++
++	/* samsung isocell gm2, 48 mp quad bayer; 4 lanes, 26 mhz mclk */
++	camera@10 {
++		compatible = "samsung,s5kgm2";
++		reg = <0x10>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_main_pins>;
++		clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG3_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_TCK_26M_MX9>;
++		assigned-clock-rates = <26000000>;
++		vio-supply = <&cam_vcamio>;
++		vana-supply = <&cam_main_vcama>;
++		vdig-supply = <&cam_main_vcamd>;
++		reset-gpios = <&pio 20 GPIO_ACTIVE_LOW>;
++		powerdown-gpios = <&pio 19 GPIO_ACTIVE_LOW>;
++		orientation = <1>;
++		/* mounted like the front sensor (checked on the phone) */
++		rotation = <270>;
++
++		port {
++			s5kgm2_out: endpoint {
++				data-lanes = <1 2 3 4>;
++				link-frequencies = /bits/ 64 <676000000>;
++			};
++		};
++	};
 +};

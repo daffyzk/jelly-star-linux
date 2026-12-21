@@ -888,3 +888,108 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
   and rootfs/usr/share/jelly/omacam-lenses.toml copied to the user's
   ~/.config/omacam/lenses.toml. jelly-cam.ko is built by build-modules.sh
   and installed to /lib/modules/<rel>/extra by install-rootfs.sh.
+
+## Main camera (2026-12-21)
+
+- Sensor: Samsung S5KGM2 (ISOCELL GM2, 48 MP quad bayer) on i2c8 at 0x10,
+  chip id 0x08d2. Rails: vcama gpio 34, vcamd gpio 35, shared vcamio gpio
+  18; pdn gpio 19, rst gpio 20 (both active low). MCLK CMMCLK2 (gpio 128,
+  camtg3_sel) at 26 MHz from tck_26m_mx9: the register tables are for
+  26 MHz.
+- Driver: kernel/modules/jelly-cam/s5kgm2.c. Register sequences
+  (s5kgm2_regs.h) from MediaTek's GPL imgsensor driver as published in
+  Samsung's Galaxy kernel sources (s5kgm2_mipi_raw). Two modes, both 2x2
+  binned to an ordinary GRBG bayer: 4000x3000 at 30 fps and 1984x1112 at
+  120 fps. Gain register 0x0204 (32 = 1x), exposure 0x0202 in lines,
+  frame length 0x0340. Streams on 4 lanes, link 676 MHz.
+- CSI: port 1 (4 lanes); the front camera is on port 0. jelly-cam now has
+  one video node per camera; they share seninf and camsv2, so only one
+  streams at a time (EBUSY otherwise).
+- Seninf clock limit: with one pixel per clock the seninf -> camsv path
+  only works up to 312 MHz (univpll_d4_d2). At 392 MHz it fails 2 runs in
+  3, at 458/499 MHz always: camsv raises DMA errors and delivers no frames
+  (measured on the front camera, so not sensor specific). The dt sets all
+  four seninf muxes to 312 MHz.
+- Two pixels per clock: the main sensor's lines arrive at ~385 Mpixel/s, so
+  it needs the 2-pixel mode. It takes four settings: seninf mux
+  PIX_MODE_SEL = 1, cam mux CHK_CTL pixel mode = 1, camsv TG_SEN_MODE bit 1
+  (double data bus) and camsv PAK bits 6:5 = 1. The PAK field was found by
+  sweeping bits with the front sensor's colour bars; bit 5 gives a
+  bit-exact frame against one-pixel mode, bit 6 drops every other pair
+  (probably 4-pixel mode). jelly-cam switches when the link carries more
+  than 300 Mpixel/s.
+- A camsv DMA error interrupt repeats on every clock once raised: it used
+  to starve the phone for minutes. The driver now counts it once and masks
+  it for the rest of the stream.
+- libcamera: the soft ISP's GPU debayer (panfrost) is about 3x slower here
+  than its CPU path: 20 full 12 MP frames take 5.9 s on the GPU and 1.7 s
+  on the CPU (LIBCAMERA_SOFTISP_MODE=cpu); previews are faster on the CPU
+  too. Not made the default yet.
+- Tuning: rootfs/usr/share/libcamera/ipa/simple/s5kgm2.yaml, black level 64
+  (10 bit, measured), colour matrices borrowed from the front camera until
+  both are calibrated. omacam lens table: preview 1984x1112, stills
+  4000x3000, rotation 270 (checked on the phone).
+- Autofocus: the actuator at i2c8 0x0c is a Dongwoon DW9800W (register
+  0x00 reads 0xf2, 0x07 reads 0x60). Its registers follow mainline's dw9719
+  driver (control 0x02, position 0x03/0x04, mode 0x06, vcm frequency 0x07),
+  but that driver does not know id 0xf2. MediaTek's GPL DW9800WAF.c
+  initialises it with 0x02=0x01, 0x02=0x00, 0x02=0x02, 0x06=0x40,
+  0x07=0x60, then writes the 10-bit position to 0x03/0x04. Not done yet.
+- Photo latency: a 12 MP shot takes ~1 s from shutter to file. The sensor
+  start costs ~0.6 s (1100 register writes at 400 kHz) and a photo starts
+  it twice (to the still mode and back). Work in progress, untested:
+  burst writes to the indirect data port 0x6f12 (~990 of the 1100) and
+  skipping the init sequence while the sensor stays powered.
+- Colour calibration (both cameras) is planned: photograph the same
+  objects with the Jelly Star and a reference phone, then fit the colour
+  matrices (and white balance) of imx219.yaml and s5kgm2.yaml to match.
+- Photo latency result: with the 0x6f12 bursts and init skipped while
+  powered, a mode switch to first frame takes ~290 ms (4000x3000) and
+  ~170 ms (1984x1112), down from ~540 and ~450 ms; a cold start ~450 ms.
+  Colour bars byte-identical to the per-register driver. Reverted anyway:
+  in real use photos felt no faster (most of the delay is omacam) and the
+  preview grew grey vertical stripes, most likely from registers one mode
+  sets and the other doesn't once the init is skipped. The driver resets
+  and writes the full init on every stream start again.
+
+## GPS (2026-12-21)
+
+- Kernel: gps_drv_stp + gps_pwr from the Zinwa GPL tree build after two fixes
+  (vendor-drivers/0002). /dev/stpgps first failed with ENODEV: "WMT-CORE: ops for type(2)
+  not found". wmt_func.h enables the GPS ops only with IS_ENABLED(CONFIG_MTK_COMBO_GPS), which
+  the make variable doesn't define for C; KCFLAGS=-DCONFIG_MTK_COMBO_GPS_MODULE=1 fixes it.
+  After that WMT powers GPS (VCN28 on) and drives the L1 LNA (GPIO25) high through the connsys
+  gps_lna_state_oh pins.
+- mnld (64-bit, Android 12) runs in a bionic chroot built from the phone's own super partition
+  (tools/lpextract.py, tools/gnss/build-gnss-root.py, follows symlinks such as
+  libmnl.so -> mt6789/libmnl.so). Without system properties it loops on "get chip id fail":
+  propstub.so (LD_PRELOAD) serves persist.vendor.connsys.chipid=0x6789,
+  vendor.connsys.adie.chipid=0x6631 and the other stock values from /etc/props.
+- Instead of the hal2mnl socket protocol, jelly-gnss drives the stock gps.default.so through
+  AOSP's legacy GPS HAL interface. MediaTek's callback table is 112 bytes (AOSP's 12 entries
+  plus a gnss-name callback and one more), its GpsLocation 104 bytes; GpsInterface and the
+  device struct keep AOSP's layout (found from the module's size check and its function tables;
+  its .gnu_debugdata names the local functions).
+- jelly-gnss has no NDK: it links against throwaway libc/libdl stubs and enters through bionic's
+  __libc_init from a five-instruction _start.
+- Result: chip hw_ver 8A00 detected, navigation runs, about 9 standard NMEA sentences a second on
+  /run/jelly-gnss/nmea.sock; GeoClue connects to it on demand. Indoors no satellites (no GSV).
+  EPO download fails (vendor server, no DNS in the chroot).
+- First outdoor test: no satellites in 3 minutes. mnld logged
+  "dlopen libcustom_nvram.so failed" and init_cfg C0/C1/initU/lastU = 0: no clock
+  calibration, on a phone whose GPS shares the 26 MHz clock (coclock, coTMS). Added
+  libcustom_nvram/libnvram to the root, nvdata mounted read-only, the stock fstab.mt6789
+  and ro.boot.hardware/ro.boot.slot_suffix props (fs_mgr failed with "failed to read
+  fstab" until the slot suffix was set). Now NVM_GetFileDesc opens APRDEB/GPS and the
+  values are C0 0.362, C1 -0.268, initU -0.00085, lastU 1e-4 (floats). Outdoor retest
+  pending. AGC (PMTKAGC 3-6) is no RF indicator: GPS signals sit below the noise floor.
+- Dead end: making gps_emi's IOCTL_EMI_MEMORY_INIT succeed (stock gps node values) set
+  the ADC capture address but left a thread stuck in gps_lna_pin_ctrl (GPS_open); reboot
+  needed. Not needed for navigation; reverted.
+- Second outdoor test, with the NVRAM calibration loaded: still nothing. jelly-gnss now logs
+  the HAL's gnss_sv_status callback, and it reported "0 in view" for minutes under open
+  sky, so the receiver hears no satellite at all (not just no fix). GPIO25 (L1 LNA) high,
+  GPIO26 (L5 LNA) driven high too, VCN28 on, WMT_SOC.cfg as stock (co_clock_flag=1,
+  wmt_gps_lna_enable=0): no change. STP traffic chip->AP 560-800 B/s while navigating.
+  Next: compare against stock Android on this phone (does GPS work there at all, and its
+  mnld/dmesg sequence).

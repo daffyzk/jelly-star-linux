@@ -1,0 +1,20 @@
+#!/bin/sh
+# prepare the gnss android root (/opt/android-gnss, built by tools/gnss/build-gnss-root.py):
+# the host's /dev, /proc and /sys, the daemon's writable data, and /run/jelly-gnss for the
+# nmea socket. safe to run more than once.
+R=/opt/android-gnss
+set -e
+for m in dev proc sys; do
+	mkdir -p $R/$m
+	mountpoint -q $R/$m || mount --bind /$m $R/$m
+done
+# mnld keeps almanac, ephemeris and its settings here between runs
+mkdir -p /var/lib/jelly/gnss $R/data/vendor/gps
+mountpoint -q $R/data/vendor/gps || mount --bind /var/lib/jelly/gnss $R/data/vendor/gps
+mkdir -p $R/data/agps_supl $R/data/vendor/log/gps $R/mnt/vendor/nvdata $R/mnt/vendor/nvcfg
+# this phone's own nvram (gps clock calibration), read only: android's nvdata partition
+if [ -e /dev/disk/by-partlabel/nvdata ] && ! mountpoint -q $R/mnt/vendor/nvdata; then
+	mount -o ro,noload /dev/disk/by-partlabel/nvdata $R/mnt/vendor/nvdata || true
+fi
+mkdir -p /run/jelly-gnss $R/run/jelly-gnss
+mountpoint -q $R/run/jelly-gnss || mount --bind /run/jelly-gnss $R/run/jelly-gnss

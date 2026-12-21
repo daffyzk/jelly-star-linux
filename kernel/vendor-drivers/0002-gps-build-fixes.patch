@@ -1,0 +1,30 @@
+gps: build fixes for linux 7.3
+
+platform_driver.remove returns void now, and gps_pwr listed itself as its own object,
+which current kbuild rejects.
+---
+--- a/drivers/misc/mediatek/connectivity/gps/gps_stp/lna_ctrl/src/gps_lna_drv.c
++++ b/drivers/misc/mediatek/connectivity/gps/gps_stp/lna_ctrl/src/gps_lna_drv.c
+@@ -195,11 +195,10 @@
+ 	return 0;
+ }
+ 
+-static int gps_lna_remove(struct platform_device *pdev)
++static void gps_lna_remove(struct platform_device *pdev)
+ {
+ 	GPS_INFO_FUNC("do gps_lna_remove");
+ 	platform_set_drvdata(pdev, NULL);
+-	return 0;
+ }
+ 
+ static int gps_lna_drv_suspend(struct device *dev)
+--- a/drivers/misc/mediatek/connectivity/gps/gps_pwr/Kbuild
++++ b/drivers/misc/mediatek/connectivity/gps/gps_pwr/Kbuild
+@@ -35,7 +35,6 @@
+ MODULE_NAME := gps_pwr
+ obj-m += $(MODULE_NAME).o
+ 
+-$(MODULE_NAME)-objs += gps_pwr.o
+ ifeq ($(GPS_PWR_TEST_SUPPORT),y)
+ ccflags-y += -DGPS_PWR_TEST_ENABLE
+ endif

@@ -41,10 +41,11 @@ Checked on the first phone, December 2026.
 | Mobile data, calls, SMS | Not attempted | The Zinwa port has LTE data on the same SoC |
 | IR blaster | Partly | `/dev/lirc0` (pwm-ir-tx); signal verified, no device has answered yet |
 | Front camera | Works | IMX219 through our camsv raw capture driver (`kernel/modules/jelly-cam`) and libcamera's software ISP; 30 fps preview, 8 MP stills in omacam |
-| Main camera | No | Samsung S5KGM2 answers on its bus; no sensor driver yet |
+| Main camera | Partly | Samsung S5KGM2, our sensor driver (`kernel/modules/jelly-cam/s5kgm2.c`): 12 MP stills, 1984x1112 preview; no autofocus yet (DW9800W), colours not calibrated |
 | Accelerometer, gyroscope, auto-rotate | Works | SH3001 on spi2, our IIO driver, iio-sensor-proxy; see docs/sensors.md |
 | Compass | Partly | ST480MS on i2c1, our IIO driver reads raw values; calibration and heading not done (docs/sensors.md) |
-| GPS, NFC, light and proximity | No | |
+| GPS | No | Stock `mnld` and GPS HAL in an Android root built on the phone, NMEA to GeoClue ([docs/gnss.md](docs/gnss.md)); receiver sees no satellites yet, even outdoors |
+| NFC, light and proximity | No | |
 
 ## Layout
 

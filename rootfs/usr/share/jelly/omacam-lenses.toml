@@ -6,10 +6,23 @@
 # it is used for stills only. the soft isp's debayer trims a few columns,
 # so the sizes asked for are a little under the sensor's (asking 1640 wide
 # makes libcamera fall back to the full mode).
-# the main camera (samsung s5kgm2) has no driver yet.
+# main: samsung s5kgm2 (48 mp quad bayer). the sensor modes bin it to
+# 4000x3000 (15+ fps through the soft isp, stills) and 1984x1112 (16:9
+# crop, used for the viewfinder). no autofocus driver yet.
 
 device = "jelly-star"
 max_zoom = 4.0
+
+[[lens]]
+role = "main"
+name = "Main"
+id = "/base/soc/i2c@11eb2000/camera@10" # samsung s5kgm2
+zoom = 1.0
+base_iso = 50
+preview = [1984, 1112]
+still = [4000, 3000]
+autofocus = false
+mirror = false
 
 [[lens]]
 role = "front"
