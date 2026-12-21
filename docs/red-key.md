@@ -48,3 +48,9 @@ log: `journalctl --user -u jelly-redkey`.
 The settings could get a page in the shell: an Omarchy shell plugin (like
 Voxtype's settings panel) with a picker for each gesture that writes this
 same file. The daemon wouldn't need to change.
+
+The `hold` gesture could open Omamobile's voice bar
+(`exec:omamobile-voice start`): dictation into the app in front, a prompt for
+the agent, or copy/search. A true push-to-talk (finish on release) would need a
+release event in the daemon and a voice command that ends the recording; not
+built.

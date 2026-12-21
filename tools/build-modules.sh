@@ -26,7 +26,7 @@ for m in btif_drv connadp connfem conn_md_drv ccci_util_lib ccmni ccci_auxadc cc
 done
 
 # our modules: built from a copy under out/, so the repo stays free of build output
-for m in jelly-audio jelly-lpm jelly-vcodec jelly-flash; do
+for m in jelly-audio jelly-lpm jelly-vcodec jelly-flash jelly-cam; do
 	w=$top/out/modsrc/$m
 	rm -rf "$w"
 	mkdir -p "$(dirname "$w")"

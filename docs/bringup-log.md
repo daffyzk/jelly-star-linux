@@ -803,3 +803,88 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
 - Now configurable (same day): a user service plus ~/.config/jelly/redkey.json
   with single/double/hold set to none, torch or exec:<cmd>. See docs/red-key.md. A settings
   page in the shell is a possible later step.
+
+## Camera: sensors found (2026-12-21)
+
+- Stock: legacy MediaTek imgsensor/ISP6s stack (imgsensor_isp6s, camera_isp,
+  camera_dip_isp6s, seninf*), driven by the closed Android camera HAL.
+- Sensors (stock imgsensor module + chip IDs read on our kernel):
+  - main: Samsung S5KGM2 (48 MP, 4000x3000) on i2c8 at 0x10, id 0x08d2.
+    Same bus: 0x0c (likely the AF actuator), 0x50 (OTP EEPROM, not read),
+    0x58 (unknown).
+  - front: Sony IMX219 (8 MP) on i2c4 at 0x10, id 0x0219. Mainline has
+    an imx219 driver.
+- Wiring (stock overlay): rails are GPIO-switched LDOs. Shared vcamio GPIO18.
+  Main: vcama GPIO34, vcamd GPIO35, pdn GPIO19, rst GPIO20, MCLK CMMCLK2
+  (GPIO128, topckgen camtg3_sel). Front: vcama GPIO36, vcamd GPIO37,
+  pdn GPIO15, rst GPIO16, MCLK CMMCLK0 (GPIO126, camtg_sel). The bootloader
+  already muxes the MCLK pins and the i2c4/i2c8 pins; camtg muxes sit at 24 MHz.
+- tools/camera/camprobe.py does it without a reflash: switches the rails,
+  ungates the MCLK, bit-bangs i2c4/i2c8 over libgpiod and reads 0x0000.
+  i2c4 and i2c8 are still disabled in our dts.
+- Missing for pictures: no mainline MIPI CSI receiver (seninf) or raw DMA
+  (camsv) driver for any MediaTek phone SoC (BayLibre's unmerged mt8365
+  seninf+camsv series is the closest template), no S5KGM2 driver. The hardware
+  ISP needs MediaTek's closed 3A userspace, so the plan would be raw capture +
+  libcamera's software ISP.
+- Register sources for a seninf + camsv driver (all GPL kernel code, read for
+  register meanings only):
+  - On MT6789 (ISP6s) the stock kernel only maps the seninf/camsv registers;
+    the closed camera HAL programs them. Xiaomi's rock-u-oss kernel (Poco M5,
+    MT6789) confirms this. Its isp_6s cam_regs.h still gives a few camsv
+    offsets: MODULE_EN 0x10, INT_EN 0x18, INT_STATUS 0x1c, SW_CTL 0x20,
+    TG_SEN_MODE 0x130, TG_VF_CON 0x134, TG_INTER_ST 0x16c, IMGO_BASE_ADDR
+    0x420, FBC_IMGO_CTL1 0xa00.
+  - ISP7.1 (MediaTek v4l2 camsys in Xiaomi daumier-s-oss, MT6983) has the
+    same camsv register order as MT6789, shifted by 0x30 in the top and TG
+    parts; its DMA and FBC blocks sit elsewhere.
+  - MT8183 (ISP5) seninf in ChromeOS chromeos-5.10
+    (drivers/media/platform/mtk-isp/isp_50/seninf) uses one 0x1000 page per
+    seninf with the top control in the first page, the same layout as
+    MT6789's DT (seninf_top/seninf1 at 0x1a004000, seninf2-6 every 0x1000).
+    Best template for the receiver.
+  - BayLibre's MT8365 ISP3.0 seninf+camsv (v8, Jan 2025, not merged) is the
+    model for the v4l2/media-controller structure.
+- Power: the MT6789 CAM power domains (12-14) are in the dtsi, but genpd
+  only registers disp on our kernel. As with vdec, the driver will have to
+  power the CAM domain itself. Reading camsys registers with the domain off
+  hangs the bus, so no register probing until that exists.
+
+### Camera: highlight wrap fixed (2026-12-21)
+
+- Cause: camsv's packer input width. Register camsv+0x2d0 (PAK_CON on
+  newer camsv, PAK_IN_BIT in bits 20:16) resets to 0x000c0010 = 12-bit
+  input, but the TG hands over 14-bit msb-aligned samples, so every 10-bit
+  pixel came out shifted left by 2 and cut to 10 bits (bright areas
+  wrapped to dark: purple/green blotches). Writing PAK_IN_BIT = 14 (what
+  MediaTek's isp7 camsv driver does) gives exact raw10: colour-bar white
+  1023, natural noise (values no longer multiples of 4).
+- Found by sweeping camsv 0x170-0x3fc on the sensor test pattern.
+- Driver now outputs SRGGB10 (10 bits in 16), which libcamera's soft ISP
+  handles on the GPU path too. Tuning file black level back to 4096
+  (64 at 10 bits). Debug module parameters removed.
+- Colour: imx219.yaml gets libcamera's raspberry pi imx219 colour matrices
+  (2860-5858 K) as a starting point; black level measured at exactly 64
+  on all four channels (exposure 4 lines, gain 0).
+- Frame rate: omacam previewed in the full 3280x2464 mode (15 fps max).
+  libcamera's simple pipeline only picks the binned 1640x1232 mode when the
+  requested size fits the soft ISP's output for it, which is a few columns
+  narrower, so asking for 1640x1232 falls back to the full mode. The lens
+  table rootfs/usr/share/jelly/omacam-lenses.toml (installed as
+  ~/.config/omacam/lenses.toml) asks for 1632x1232 previews (30 fps) and
+  3264x2464 stills.
+- libcamera: the phone's libcamera is Omamobile's package (0.7.2-4.23,
+  57 patches: exposure and white balance carried across a mode switch,
+  faster AGC, highlight handling, noise reduction). A plain v0.7.2 build
+  with only the jelly-cam line had replaced it, which is why taking a
+  photo (a switch to the full mode) stalled and flashed green. Rebuilt
+  from omamobile's packages/libcamera patches plus
+  rootfs/usr/share/jelly/libcamera-0001-simple-add-jelly-cam.patch (now
+  made against that stack), meson options as in its PKGBUILD,
+  buildtype release.
+- Install, not scripted yet: the camera needs libcamera rebuilt from
+  omamobile's packages/libcamera with
+  rootfs/usr/share/jelly/libcamera-0001-simple-add-jelly-cam.patch added,
+  and rootfs/usr/share/jelly/omacam-lenses.toml copied to the user's
+  ~/.config/omacam/lenses.toml. jelly-cam.ko is built by build-modules.sh
+  and installed to /lib/modules/<rel>/extra by install-rootfs.sh.

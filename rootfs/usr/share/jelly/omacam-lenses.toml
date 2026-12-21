@@ -1,0 +1,23 @@
+# omacam lens table for the unihertz jelly star (mt6789), in the format of
+# omacam's data/cheetah.toml. install as ~/.config/omacam/lenses.toml.
+#
+# front: sony imx219. the 2x2-binned 1640x1232 mode previews at 30 fps;
+# the full 3280x2464 mode tops out at 15 fps, too slow for a viewfinder, so
+# it is used for stills only. the soft isp's debayer trims a few columns,
+# so the sizes asked for are a little under the sensor's (asking 1640 wide
+# makes libcamera fall back to the full mode).
+# the main camera (samsung s5kgm2) has no driver yet.
+
+device = "jelly-star"
+max_zoom = 4.0
+
+[[lens]]
+role = "front"
+name = "Front"
+id = "/base/soc/i2c@11eb1000/camera@10" # sony imx219
+zoom = 1.0
+base_iso = 50
+preview = [1632, 1232]
+still = [3264, 2464]
+autofocus = false
+mirror = true

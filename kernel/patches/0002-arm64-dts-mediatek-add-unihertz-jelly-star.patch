@@ -1,7 +1,7 @@
 Subject: arm64: dts: mediatek: add the Unihertz Jelly Star
 
 Board devicetree for the Unihertz Jelly Star (MT6789): display, touch, charger,
-gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster.
+gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front camera.
 Also labels the VDEC power domain in mt6789.dtsi.
 ---
 --- a/arch/arm64/boot/dts/mediatek/Makefile
@@ -27,7 +27,7 @@ Also labels the VDEC power domain in mt6789.dtsi.
  						         <&vdecsys CLK_VDE2_VDEC_CKEN>,
 --- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
-@@ -0,0 +1,1210 @@
+@@ -0,0 +1,1341 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Unihertz Jelly Star (MT6789 / Helio G99), stage A bring-up.
@@ -1237,4 +1237,135 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +			clock-names = "vdec_sel", "vdec_cken", "vdec_active", "vdec_larb";
 +		};
 +	};
++};
++
++/*
++ * cameras. both sensors sit behind gpio-switched ldos (stock overlay):
++ * vcamio (1.8 v, gpio 18) is shared; main s5kgm2 on i2c8: vcama gpio 34,
++ * vcamd gpio 35, pdn gpio 19, rst gpio 20, mclk cmmclk2 (gpio 128, camtg3);
++ * front imx219 on i2c4: vcama gpio 36, vcamd gpio 37, pdn gpio 15, rst gpio
++ * 16, mclk cmmclk0 (gpio 126, camtg). the bootloader muxes the mclk and
++ * i2c pins. chip ids read with tools/camera/camprobe.py.
++ */
++/ {
++	cam_vcamio: regulator-cam-vcamio {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-vcamio";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		gpio = <&pio 18 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++	};
++
++	cam_front_vcama: regulator-cam-front-vcama {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-front-vcama";
++		regulator-min-microvolt = <2800000>;
++		regulator-max-microvolt = <2800000>;
++		gpio = <&pio 36 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <1000>;
++	};
++
++	cam_front_vcamd: regulator-cam-front-vcamd {
++		compatible = "regulator-fixed";
++		regulator-name = "cam-front-vcamd";
++		regulator-min-microvolt = <1200000>;
++		regulator-max-microvolt = <1200000>;
++		gpio = <&pio 37 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		startup-delay-us = <1000>;
++	};
++
++	/*
++	 * raw capture path (kernel/modules/jelly-cam): seninf csi-2 receiver,
++	 * its analog phy, camsv2 raw dma and the camsys clock block. register
++	 * ranges from the stock seninf config (0x1a004000 + 0xa000, analog
++	 * 0x11c80000 + 0x10000); the camsv2 interrupt is the stock one.
++	 */
++	camera: camera@1a004000 {
++		compatible = "jelly,mt6789-camera";
++		reg = <0 0x1a004000 0 0xa000>,
++		      <0 0x11c80000 0 0x10000>,
++		      <0 0x1a092000 0 0x1000>,
++		      <0 0x1a000000 0 0x1000>;
++		reg-names = "seninf", "mipi-rx", "camsv2", "camsys";
++		interrupts = <GIC_SPI 359 IRQ_TYPE_LEVEL_HIGH 0>;
++		power-domains = <&spm MT6789_POWER_DOMAIN_CAM>;
++		clocks = <&camsys CLK_CAM_M_LARB13>,
++			 <&camsys CLK_CAM_M_LARB14>,
++			 <&camsys CLK_CAM_M_SENINF>,
++			 <&camsys CLK_CAM_M_CAM>,
++			 <&camsys CLK_CAM_M_CAMTG>,
++			 <&camsys CLK_CAM_M_CAMSV1>,
++			 <&camsys CLK_CAM_M_CAMSV2>,
++			 <&camsys CLK_CAM_M_CAMSV3>,
++			 <&camsys CLK_CAM_M_CAM2MM_GALS>,
++			 <&topckgen CLK_TOP_SENINF_SEL>,
++			 <&topckgen CLK_TOP_SENINF1_SEL>,
++			 <&topckgen CLK_TOP_SENINF2_SEL>,
++			 <&topckgen CLK_TOP_SENINF3_SEL>;
++	};
++};
++
++&disp {
++	power-domain@MT6789_POWER_DOMAIN_CAM {
++		status = "okay";
++	};
++};
++
++&pio {
++	/*
++	 * front pdn line: the imx219 has no power-down pin and its binding no
++	 * such gpio; the probe script held it high, so keep it there.
++	 */
++	cam-front-pdn-hog {
++		gpio-hog;
++		gpios = <15 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "cam-front-pdn";
++	};
++
++	cam_front_pins: cam-front-pins {
++		pins-mclk {
++			pinmux = <PINMUX_GPIO126__FUNC_CMMCLK0>;
++			drive-strength = <4>;
++		};
++	};
++};
++
++&i2c4 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	camera@10 {
++		compatible = "sony,imx219";
++		reg = <0x10>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&cam_front_pins>;
++		clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
++		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
++		assigned-clock-rates = <24000000>;
++		VANA-supply = <&cam_front_vcama>;
++		VDIG-supply = <&cam_front_vcamd>;
++		VDDL-supply = <&cam_vcamio>;
++		/* the driver drives xclr high to run the sensor */
++		reset-gpios = <&pio 16 GPIO_ACTIVE_HIGH>;
++		orientation = <0>;
++		/* sensor mounting rotation, as libcamera reports it (checked on the phone) */
++		rotation = <270>;
++
++		port {
++			imx219_out: endpoint {
++				data-lanes = <1 2>;
++				link-frequencies = /bits/ 64 <456000000>;
++			};
++		};
++	};
++};
++
++&i2c8 {
++	clock-frequency = <400000>;
++	status = "okay";
 +};

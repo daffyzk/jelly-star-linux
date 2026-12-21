@@ -40,7 +40,9 @@ Checked on the first phone, December 2026.
 | Fingerprint (Sunwave SW8233) | No | Research only: the sensor is reachable through the TEE, no matching yet |
 | Mobile data, calls, SMS | Not attempted | The Zinwa port has LTE data on the same SoC |
 | IR blaster | Partly | `/dev/lirc0` (pwm-ir-tx); signal verified, no device has answered yet |
-| Cameras, GPS, NFC, sensors | No | Sensors sit behind the SCP co-processor |
+| Front camera | Works | IMX219 through our camsv raw capture driver (`kernel/modules/jelly-cam`) and libcamera's software ISP; 30 fps preview, 8 MP stills in omacam |
+| Main camera | No | Samsung S5KGM2 answers on its bus; no sensor driver yet |
+| GPS, NFC, sensors | No | Sensors sit behind the SCP co-processor |
 
 ## Layout
 
