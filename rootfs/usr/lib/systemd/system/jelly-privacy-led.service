@@ -1,0 +1,11 @@
+[Unit]
+Description=Jelly Star privacy light: notification led yellow while a camera or the microphone records
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/jelly/jelly-privacy-led
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

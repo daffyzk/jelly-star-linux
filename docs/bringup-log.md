@@ -1020,3 +1020,12 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
   Android or another unit before more work.
 - Using the earpiece as a second speaker (DAC L to HS, DAC R to the speaker amp, as stock's
   `dual_speaker_output`) is possible in software once an earpiece is known to work.
+
+## Privacy light (2026-12-21)
+
+- `jelly-privacy-led` (system service) lights the notification LED yellow while any app
+  captures: a camera sensor (s5kgm2, imx219) is runtime-powered only while it streams, and
+  an ALSA capture substream is RUNNING while the microphone records. Polled every 0.5 s.
+- It sets the LED triggers to `none` while lit and gives them back to `pattern` (feedbackd)
+  afterwards. Colour: red 170, green 255 (equal red and green reads orange on this LED, red 90
+  read green).

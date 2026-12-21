@@ -34,7 +34,7 @@ Checked on the first phone, December 2026.
 | Double-tap to wake | Works | While not suspended |
 | Flashlight | Works | Dual-tone LM3643, Omamobile's torch tile, double tap on the red key |
 | Red key | Works | Single/double/hold actions from a config file, see [docs/red-key.md](docs/red-key.md) |
-| Notification LED | Works | Front RGB AW2033, red/green/blue:status for feedbackd; blue is dim |
+| Notification LED | Works | Front RGB AW2033, red/green/blue:status for feedbackd; blue is dim. Yellow privacy light while a camera or the microphone records (`jelly-privacy-led`) |
 | Rear light strips | No | Lights up by hand, control not understood yet (docs/bringup-log.md) |
 | Hardware video decoding | Works | H.264 up to 1080p through GStreamer, see [docs/video-decoder.md](docs/video-decoder.md) |
 | Fingerprint (Sunwave SW8233) | No | Research only: the sensor is reachable through the TEE, no matching yet |

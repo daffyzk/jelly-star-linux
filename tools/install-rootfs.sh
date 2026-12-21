@@ -85,7 +85,7 @@ mkdir -p "$ov/etc/systemd/system/multi-user.target.wants"
 ln -s /usr/lib/systemd/system/jelly-boot-ok.service "$ov/etc/systemd/system/multi-user.target.wants/"
 # video decoder: both units skip themselves until the android root exists (docs/video-decoder.md)
 # gps: both units skip themselves until jelly-gnss-setup has built the android root
-for u in jelly-logdw jelly-vcodec jelly-mnld jelly-gnss; do
+for u in jelly-logdw jelly-vcodec jelly-mnld jelly-gnss jelly-privacy-led; do
 	ln -s /usr/lib/systemd/system/$u.service "$ov/etc/systemd/system/multi-user.target.wants/"
 done
 # red key: actions from ~/.config/jelly/redkey.json (docs/red-key.md), a user service

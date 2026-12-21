@@ -1,0 +1,85 @@
+#!/usr/bin/python3
+# privacy light: the notification led turns yellow while a camera or the microphone is
+# capturing, whichever app does it.
+#   camera: a sensor (s5kgm2 or imx219) is runtime-powered only while it streams
+#   microphone: an alsa capture substream is open and not closed
+# polled twice a second. feedbackd owns the led otherwise (pattern trigger); it gets the
+# trigger back when capture stops.
+import glob
+import os
+import time
+
+LEDS = "/sys/class/leds"
+# red and green both on read orange on this led; less red gives yellow
+COLOUR = {"red": 170, "green": 255, "blue": 0}
+SENSORS = ("s5kgm2", "imx219")
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write(path, value):
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+    except OSError:
+        pass
+
+
+def sensor_paths():
+    out = []
+    for d in glob.glob("/sys/bus/i2c/devices/*"):
+        if read(d + "/name") in SENSORS:
+            out.append(d + "/power/runtime_status")
+    return out
+
+
+def camera_on(paths):
+    return any(read(p) == "active" for p in paths)
+
+
+def mic_on():
+    for s in glob.glob("/proc/asound/card*/pcm*c/sub*/status"):
+        st = read(s)
+        if st and st != "closed" and "state: RUNNING" in st:
+            return True
+    return False
+
+
+def led(on):
+    for c, v in COLOUR.items():
+        base = f"{LEDS}/{c}:status"
+        if not os.path.isdir(base):
+            continue
+        if on:
+            write(base + "/trigger", "none")
+            write(base + "/brightness", v)
+        else:
+            write(base + "/brightness", 0)
+            write(base + "/trigger", "pattern")
+
+
+def main():
+    paths = sensor_paths()
+    lit = False
+    rescan = 0
+    while True:
+        rescan += 1
+        if rescan >= 20:
+            # sensor drivers can load after us
+            paths = sensor_paths()
+            rescan = 0
+        want = camera_on(paths) or mic_on()
+        if want != lit:
+            led(want)
+            lit = want
+        time.sleep(0.5)
+
+
+if __name__ == "__main__":
+    main()
