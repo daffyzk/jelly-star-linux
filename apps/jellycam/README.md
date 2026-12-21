@@ -8,8 +8,10 @@ wait.
 
 - Main camera: S5KGM2, 4000x3000 at about 29 fps, 12 MP photos.
 - Front camera: IMX219, 3280x2464 at 15 fps, 8 MP photos, mirrored preview.
-- Shutter: the white button, volume down (jellycam asks the compositor to hold back its global
-  shortcuts while it has focus), or space.
+- Shutter: the white button, either volume key (one photo per press), or space. To get the
+  volume keys, jellycam asks the compositor to hold back its shortcuts while it has focus, and
+  passes the power key on to Omamobile's key handler (`omamobile-keys`) the way Hyprland would:
+  lock, system menu on a long press, and power + volume down for a screenshot keep working.
 - Processing: black level, white balance (grey world), colour matrix (libcamera's Raspberry Pi
   IMX219 tuning at 4650 K), sRGB curve, highlight roll-off. The preview takes a per-channel median of five sensor cells per screen pixel, which removes hot
   pixels and colour speckle. Photos get a hot pixel filter
@@ -24,7 +26,7 @@ wait.
   (`focus_absolute` on the sensor subdev).
 - Photos go to `~/Pictures/Camera`, JPEG quality 92, written in a worker thread.
 - `JELLYCAM_DEBUG=1` shows frame rate, exposure, gain and white balance; `JELLYCAM_FRONT=1`
-  starts on the front camera.
+  starts on the front camera, `JELLYCAM_KEYLOG=1` logs hardware keys and what is passed on.
 
 Build on the phone: `meson setup build && ninja -C build`. Needs gtk4, libepoxy, libjpeg-turbo
 and libdrm headers.

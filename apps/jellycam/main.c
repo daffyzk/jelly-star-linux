@@ -4,6 +4,7 @@
 
 #include <glib-unix.h>
 #include <gtk/gtk.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -19,6 +20,8 @@ struct app {
 	int which;		/* index into jc_sensors */
 	guint fd_src;
 	bool gl_ok, running, photo_wanted, debug;
+	bool power_down, volume_down;	/* hardware keys held */
+	bool power_chord;		/* another key went down while power was held */
 	int saving;
 	char *last_path;
 	uint8_t stats[JC_STATS_W * JC_STATS_H * 4];
@@ -295,19 +298,78 @@ static void open_gallery(GtkButton *b, gpointer data)
 	g_app_info_launch_default_for_uri(uri, NULL, NULL);
 }
 
+/*
+ * jellycam holds back the compositor's shortcuts while it is focused, to get the volume keys.
+ * the power key still has to lock the phone, open the system menu on a long press and take a
+ * screenshot with volume down, so hand it to omamobile's key handler as hyprland would.
+ */
+static void omamobile_keys(const char *event)
+{
+	g_autofree char *cmd = g_strdup_printf("omamobile-keys %s", event);
+	g_autofree char *path = g_find_program_in_path("omamobile-keys");
+
+	if (getenv("JELLYCAM_KEYLOG"))
+		fprintf(stderr, "%.3f forward %s\n", g_get_monotonic_time() / 1e6, event);
+	if (path)
+		g_spawn_command_line_async(cmd, NULL);
+}
+
 static gboolean key(GtkEventControllerKey *k, guint keyval, guint code, GdkModifierType m,
 		    gpointer data)
 {
+	struct app *a = data;
+
 	(void)k;
 	(void)code;
 	(void)m;
-	/* space or a volume key takes a picture */
-	if (keyval == GDK_KEY_space || keyval == GDK_KEY_AudioRaiseVolume ||
-	    keyval == GDK_KEY_AudioLowerVolume) {
+	if (getenv("JELLYCAM_KEYLOG"))
+		fprintf(stderr, "%.3f down %s\n", g_get_monotonic_time() / 1e6, gdk_keyval_name(keyval));
+	if (keyval == GDK_KEY_PowerOff) {
+		if (!a->power_down)
+			omamobile_keys("power-down");
+		a->power_down = true;
+		a->power_chord = false;
+		return TRUE;
+	}
+	if (keyval == GDK_KEY_AudioRaiseVolume || keyval == GDK_KEY_AudioLowerVolume) {
+		/* power + volume down: omamobile's screenshot */
+		if (a->power_down && keyval == GDK_KEY_AudioLowerVolume) {
+			if (!a->volume_down)
+				omamobile_keys("volume-down");
+			a->power_chord = true;
+		}
+		/* one photo per press, however long the key is held */
+		else if (!a->volume_down)
+			shutter(NULL, data);
+		a->volume_down = true;
+		return TRUE;
+	}
+	if (keyval == GDK_KEY_space) {
 		shutter(NULL, data);
 		return TRUE;
 	}
 	return FALSE;
+}
+
+static void key_up(GtkEventControllerKey *k, guint keyval, guint code, GdkModifierType m,
+		   gpointer data)
+{
+	struct app *a = data;
+
+	(void)k;
+	(void)code;
+	(void)m;
+	if (getenv("JELLYCAM_KEYLOG"))
+		fprintf(stderr, "%.3f up %s\n", g_get_monotonic_time() / 1e6, gdk_keyval_name(keyval));
+	if (keyval == GDK_KEY_PowerOff) {
+		a->power_down = false;
+		/* like hyprland: power's release does not count once another key joined it */
+		if (!a->power_chord)
+			omamobile_keys("power-up");
+		a->power_chord = false;
+	} else if (keyval == GDK_KEY_AudioRaiseVolume || keyval == GDK_KEY_AudioLowerVolume) {
+		a->volume_down = false;
+	}
 }
 
 static const char css[] =
@@ -403,13 +465,15 @@ static void activate(GtkApplication *gapp, gpointer data)
 
 	kc = gtk_event_controller_key_new();
 	g_signal_connect(kc, "key-pressed", G_CALLBACK(key), a);
+	g_signal_connect(kc, "key-released", G_CALLBACK(key_up), a);
 	gtk_widget_add_controller(a->win, kc);
 
 	gtk_window_set_child(GTK_WINDOW(a->win), overlay);
 	gtk_window_present(GTK_WINDOW(a->win));
 	/*
 	 * the compositor binds the volume keys globally; while jellycam is focused it asks for
-	 * them (keyboard-shortcuts-inhibit) so volume down works as a shutter
+	 * them (keyboard-shortcuts-inhibit) so they work as a shutter. the power key is passed on
+	 * to omamobile-keys (see key())
 	 */
 	gdk_toplevel_inhibit_system_shortcuts(
 		GDK_TOPLEVEL(gtk_native_get_surface(GTK_NATIVE(a->win))), NULL);
