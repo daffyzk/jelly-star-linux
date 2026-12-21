@@ -610,3 +610,196 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
     a 256 MB pool; that kernel was not built or tested yet.
   - Still open: first decoded frame, the daemon's 720p cap ("eFuse dev open fail"), MM21
     detiling for display, autostart, encoder.
+- Decoding works (2026-12-20, kernel #58 + 256 MB CMA pool, everything else in the modules):
+  - H.264 at 320x240, 1280x720 and 1920x1080 decodes every frame; compared with ffmpeg's
+    software decode the output is bit-exact (luma and chroma), also after GStreamer's
+    `videoconvert` detiles it. 1080p: about 187 fps decode only, 58 fps with a 4-thread detile.
+  - The daemon blocked in `perf_lock_acq` (a hwbinder call to Android's power HAL) until the
+    kernel's 5 s IPI timeout killed it: `tools/vcodec/stubs/libmtkperf_client_vendor.c` answers
+    at once and replaces the vendor library in the android root.
+  - Plain GStreamer MMAP capture buffers have no dma-buf: NULL guards on the vendor's
+    get_file/fput of `fb_base[].dmabuf`.
+  - "Fail to Fetch Barrel shifter" had three causes: the vendor clock parser only enabled clocks
+    with Unihertz's name prefixes (unprefixed names now go to the main clocks); the vdec power
+    domain came up through mtk_smi_larb_get on Android (now our own runtime PM); and larb4
+    resets with the IOMMU bit set on every port (now cleared to physical addressing after every
+    power-up).
+  - The decoder writes chroma right after luma in one buffer and ignores the second plane
+    address: MM21 is offered as one plane (fourcc M21S).
+  - Every vdec register read 0x000107b0 whenever the screen was off: the vdec reaches DRAM
+    through the display SMI, clocked from `disp_sel`, which the display gates when it blanks.
+    The decoder now holds `disp_sel` while it is clocked. Enabling the `smi_common_disp` node
+    instead was tried and is wrong: its runtime suspend gates `mm_smi_*`, which the display
+    never refcounted, and the screen turned to rainbow noise (reboot also hung in DRM shutdown).
+  - GStreamer never finished at end of stream: the vendor calls the bitstream side
+    `MTK_FMT_DEC`, so enum_fmt marked the decoded formats as compressed. The OUTPUT formats are
+    now COMPRESSED | DYN_RESOLUTION, GStreamer waits for the first source-change event, and the
+    final LAST buffer ends the stream.
+  - Random "Decode Error ... at MC" and ISR timeouts, even on intra-only clips: the daemon
+    writes through cacheable mmaps and its flush ioctls end in dma-contig syncs that do nothing
+    for coherent CMA buffers. All its buffer mappings are write-combined now. (Lowering
+    `vdec_sel` made the errors worse, so it was not voltage.)
+  - 720p cap: the daemon reads its feature fuses from `/proc/device-tree/chosen/atag,devinfo`
+    (0x194 bytes, bond bits in the word at 0x10), which LK adds to Android's device tree only.
+    `jelly-vcodec-start` mounts a chroot-only tmpfs over `chosen` with a zero blob.
+  - GStreamer got 1920x1088: the daemon's pic size is aligned; the default crop/compose
+    rectangles now come from its crop info.
+  - `jelly-logdw.service` and `jelly-vcodec.service` start the daemon at boot; both skip
+    themselves until `/opt/android-vpud` exists.
+  - Still open: the MDP (hardware detile/scale) and the encoder.
+
+## Notification LED and rear light strips (2026-12-20)
+
+- Front notification LED (top left): Awinic AW2033 on i2c7 @0x45, chip id 0x09.
+  Register layout matches the AW2013 (LCTR 0x30, LCFG 0x31-33, PWM 0x34-36,
+  timing from 0x37), with differences: the LCFG current field is 4 bits (0-15),
+  and 0x04 is a second global control register. Channels: 0 red, 1 green, 2 blue.
+  - The bootloader leaves red on (GCR 0x03, GCR2 0x01, LCFG0 3, PWM0 0xff), so
+    the LED looked "always red" before the driver.
+  - Brightness: stock current is level 3 of 15. Level 15 is clearly brighter.
+    GCR2 values 0, 2 and 3 are all dimmer than 1, so it stays at 1. Blue is weak
+    even at level 15. An equal mix looks orange, so white needs red and green
+    turned down (about 40% / 60%).
+  - Driver: mainline leds-aw2013 plus an aw2033 variant
+    (kernel/patches/0008). DT node in 0002, all channels at level 15.
+    The chip handles hardware blink through the timer trigger.
+  - feedbackd: the Arch package's udev rules call /usr/libexec/fbd-ledctrl, but
+    the binary is /usr/lib/fbd-ledctrl. rootfs/etc/udev/rules.d/72-feedbackd.rules
+    replaces the package rules, with the right path, for *:status only (the
+    flash stays out of feedbackd). alarm joins the feedbackd group
+    (jelly-omamobile-setup.sh). The end-to-end feedbackd event test still needs a
+    re-login or reboot.
+- Rear light strips: TODO, not working yet. From the stock DT (lampbelt_leds):
+  - two strips; power gpios 106 and 120, enable gpios 107 and 104;
+  - pwm channel 2 (the bootloader leaves GPIO159 in PWM_2 mode, so it is likely
+    the data/dim line);
+  - strip type read from SoC auxadc channel 6 (white 0-500, colour 600-1200);
+    our kernel has no SoC auxadc driver yet;
+  - stock driver attributes: chs, colors, duty, mode (pattern data comes from
+    userspace).
+  - Hand tests with gpioset (each line driven, the rest low):
+    - all four gpios high (with 159 low, and then high): every strip LED lights,
+      bright white;
+    - any single gpio: nothing;
+    - pairs 106+107, 120+104, 106+104, 120+107: nothing.
+  - So it seems to need at least three of the lines, or a specific combination.
+    Untested: triples, 159 kept in PWM mode with a running PWM, and whether
+    "colors" means an RGB strip variant.
+
+## IR blaster (2026-12-20)
+
+- Stock DT: `irtx_pwm` on general PWM channel 0 (pwm@10048000), powered from
+  vio28, no enable gpio. The bootloader leaves GPIO95 in PWM_0 mode.
+- DT (patch 0002): pwm0 enabled with the GPIO95 PWM_0 pinmux, plus an
+  `ir-tx` node (`pwm-ir-tx`). The result is `/dev/lirc0`, raw send plus
+  scancode encoders, usable with `ir-ctl` (v4l-utils).
+- PWM bug (patch 0009): the Zinwa patches map mt6789 to the mt8183 PWM layout
+  (channels from 0x10). On this SoC those registers ignore writes. Write
+  probing found the channels at 0x80, 0x40 apart (0xb4 is a live
+  sent-periods counter), with the 26 MHz select at 0x74. Fixed with an
+  mt6789-specific data entry. Before the fix the LED never pulsed.
+- Checked: a phone front camera sees the LED. Sampling PWM_EN during an
+  NEC send gives 9035/4503 us header and ~555/565/1690 us bits, so the timing
+  is within a few percent. The kernel warns "TX will not be accurate as PWM
+  device might sleep", but in practice the timing is fine.
+- Not working yet, both codes unconfirmed:
+  - DeLonghi split AC: IRremoteESP8266 DelonghiAc frame (64 bit LSB first,
+    0x53 header byte, checksum = sum of bytes 0-6). Off sent twice, no reaction.
+    That protocol came from a portable unit (PAC A95); split units are likely
+    another OEM protocol.
+  - ViewSonic PX701-4K projector: NEC 0x83/0xF4 (address from the PJD6212
+    manual's IR table), power data tried as 0x17, 0x87 and 0x57, no reaction.
+    Next: sweep all 256 commands on 0x83/0xF4 with the projector on, or
+    capture the real remote (needs an IR receiver; the phone has none).
+
+## Battery gauge: 0% blips (2026-12-20)
+
+- Symptom: UPower now and then showed 0% for a moment, and the percentage
+  wobbled by about 4 points under load. The kernel log had `failed to report
+  'capacity' property: -6` (ENXIO: the OZ8806 did not ack an I2C read),
+  67 times in one long boot. UPower treats a failed read as 0.
+- Fix (patch 0006): every register read is retried 3 times (1-2 ms apart),
+  and if all three fail the driver serves the last good value with a
+  rate-limited warning. The OCV estimate (voltage plus IR drop) is low-pass
+  filtered with a 60 s time constant, and resets after a gap (boot, resume).
+- Result: with readings 4 times a second, the percentage holds steady while the
+  current swings from +130 to -730 mA. Under minutes of full CPU load it
+  still sags slowly (36 -> 30 over 20 s), because sustained load pulls the
+  voltage below what the IR model corrects. Properly fixing that needs
+  coulomb counting; whether the chip has a hardware charge counter is still
+  unknown.
+- Proper fix, same day: coulomb counting. Register 0x14 is the chip's charge
+  counter (CAR, signed 16 bit, counts up while charging). Calibrated against the
+  current register: 43 counts = 21 mAh over 150 s at ~504 mA, so a count is
+  5 uVh across rsense (0.5 mAh at 10 mohm). The vendor module has
+  afe_read_car / afe_write_car; we only read it.
+  - 100% = the charger's FULL at constant-charge-voltage-max (now in the
+    battery node: 4.20 V). On the OCV table that is 83%, so the usable full
+    charge is 1693 mAh of the 2040 mAh design.
+  - The count starts from the filtered OCV estimate. Below 80 mA it is pulled
+    towards the OCV estimate (30 min time constant), and below 5% OCV the OCV
+    estimate caps it. It shows 100% only after the charger reports full.
+  - New properties: charge_now, charge_full.
+  - Test: 30 s of full CPU load, capacity steady at 34% (before: 36 -> 30).
+  - Not verified yet: the full anchor (needs a charge to full), and how
+    accurate it is over a whole discharge.
+- Capacity learning, same day: after the charger reports full, the driver
+  counts the raw charge taken out (before any correction). Once the cell has
+  rested 5 min (current and the counter's interval average below 80 mA, so
+  suspend counts as rest), with OCV at 50% or less and at least 40% taken out:
+  capacity = taken out / (1 - OCV share). The result is blended half way in,
+  and only accepted between 50% and 110% of the 1693 mAh nominal. Putting
+  20 mAh back in ends the session. charge_full is writable (a write keeps the
+  percentage, and an implausible value gets -ERANGE).
+  rootfs: /usr/lib/jelly/jelly-battery-capacity with jelly-battery.service
+  (restore at boot, save at shutdown) and jelly-battery-save.timer (hourly),
+  state in /var/lib/jelly/battery-charge-full. Tested: the write, the range
+  check and save/restore. A real learning cycle is not done yet; it logs
+  "learned capacity ..." in the kernel log.
+- ViewSonic PX701-4K follow-up: the PX701-4K remote codes decoded from
+  smith6612.me (Pronto, captured with the remote on ID1) are plain NEC on
+  0x83/0xF4 with valid command inverses: Power Off 0x4E, Menu 0x30, Source
+  0x40, HDMI 0x58, Up/Down/Left/Right 0x0B/0x0C/0x0E/0x0F, Select 0x15, Exit
+  0x28, Vol+/- 0x82/0x83, Mute 0x14. Send with e.g.
+  `ir-ctl -S necx:0x83f430` (Menu). Power On is a rolling code per that author,
+  and a sweep of all 256 commands on 0x83/0xF4 with the projector in standby
+  did not wake it. A second sweep, each code as a held press (frame plus
+  4 NEC repeats), did not wake it either. So IR can control a running projector (not yet
+  confirmed on screen) but cannot switch it on. Other ways to switch it on:
+  HDMI-CEC, direct power-on plus a smart plug, or RS-232.
+- Parked until an IR receiver works (the user has an RP2040 board with an IR
+  sensor). Plan: capture 5-10 presses of the real remote's power button and
+  check them for a toggle, alternating or counter pattern. Also check our own
+  blaster's output against the capture.
+
+## App switcher previews and the touch buttons (2026-12-21)
+
+- Blank previews for Chromium, X (a Chromium web app) and sometimes Claude
+  Desktop: opening recent apps closes the on-screen keyboard, so the window
+  grows while its live copy runs. Hyprland fails that frame. Quickshell's
+  ScreencopyView then drops the copy for good (hasContent false; it never
+  emits `stopped`), and the card stays blank.
+  Fix: rootfs/usr/share/jelly/omamobile-patches/0001 (against
+  omamobile-shell 0.2.181). A card that loses its picture, or gets none
+  within a second, starts its copy again (5 tries at most).
+  /usr/lib/jelly/jelly-omamobile-patches applies it, and a pacman hook
+  (90-jelly-omamobile-patches.hook) re-applies it after upgrades. Verified by
+  the user. Worth sending upstream (github.com/derekross/omamobile).
+- Chrome's help page kept opening: the replacement GT917S panel's three
+  capacitive buttons come through the goodix driver as Meta and F1-F6, and
+  F1 is Chrome's help. rootfs/etc/udev/hwdb.d/61-jelly-goodix-keys.hwdb sets
+  scancodes 0-6 to reserved (checked with EVIOCGKEYCODE: all 0).
+  jelly-omamobile-setup.sh runs systemd-hwdb update. Double-tap to wake
+  does not use these keys.
+
+## Red key (2026-12-21)
+
+- The red programmable key is KEY_PROG1 (148) on mt6779-keypad, with clean
+  down/up events (a double tap was 90 ms apart).
+- First version: rootfs/usr/lib/jelly/jelly-redkey as a root service; it read the
+  keypad without grabbing it. A double tap (within 0.4 s) toggles
+  white:torch, the LED the Omamobile torch tile drives. Verified by the user,
+  and the tile follows. The Torch tile itself also works.
+- Now configurable (same day): a user service plus ~/.config/jelly/redkey.json
+  with single/double/hold set to none, torch or exec:<cmd>. See docs/red-key.md. A settings
+  page in the shell is a possible later step.

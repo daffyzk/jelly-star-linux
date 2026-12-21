@@ -1,7 +1,13 @@
 Subject: power: supply: add a read-only O2Micro OZ8806 battery monitor driver
 
-Voltage, current and temperature from the OZ8806 gauge, state of charge from the
-simple-battery OCV table. Reverse engineered from the register use of the vendor driver.
+Voltage, current and temperature from the OZ8806 gauge. State of charge is
+coulomb counted from the chip's charge register, started from and corrected at
+rest by the simple-battery OCV table, with 100% at the charger's full point
+(constant-charge-voltage-max). Reads are retried and fall back to the last good
+value, so userspace never sees an I2C error. The full charge capacity is
+learned from full-to-rest discharges, and charge_full is writable so userspace
+can keep it across reboots. Reverse engineered from the
+register use of the vendor driver; the charge step was calibrated on the phone.
 ---
 --- a/drivers/power/supply/Kconfig
 +++ b/drivers/power/supply/Kconfig
@@ -33,7 +39,7 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
  obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 --- a/drivers/power/supply/oz8806_battery.c
 +++ b/drivers/power/supply/oz8806_battery.c
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,612 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * O2Micro OZ8806 battery monitor, read-only.
@@ -48,21 +54,70 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 + *   0x0c ntc voltage  s16 word, value in bits 15..4, 2.5 mV per step
 + *   0x0e cell voltage s16 word, value in bits 15..4, 2.5 mV per step
 + *   0x12 current      s16 word, mA = raw * 7.81 uV * 10 / rsense_uohm / 4
++ *   0x14 charge       s16 word, coulomb counter (car), counts up while
++ *                     charging; 5 uVh per count across rsense (0.5 mAh at
++ *                     10 mohm), calibrated against the current register
 + * the register space mirrors every 0x20 bytes. this driver never writes.
++ *
++ * the chip now and then does not ack a read (-ENXIO, a few times an hour).
++ * reads are retried, and if every try fails the last good value is served,
++ * so userspace never sees an error (upower shows a failed capacity read as
++ * 0%).
++ *
++ * state of charge is coulomb counted from the car register, which the chip
++ * keeps running on its own (suspend included):
++ *  - start: from the open circuit voltage estimate (terminal voltage plus the
++ *    ir drop, low pass filtered over about a minute)
++ *  - 100% is the charger's full at constant-charge-voltage-max (4.20 V on
++ *    this phone, below the cell's 4.4 V rating), so full charge capacity is
++ *    the ocv table's share at that voltage times the design capacity
++ *  - while the current is small the ocv estimate is trusted, and the count
++ *    is pulled towards it over about half an hour; this also absorbs the
++ *    lost capacity of a worn cell
++ *  - near empty the ocv estimate caps the count, so a worn cell never
++ *    shuts down while showing a comfortable percentage
++ *
++ * full charge capacity is learned: after the charger reports full, the
++ * charge taken out is counted (raw, before any correction). once the cell has
++ * rested at half charge or less with at least 40% taken out, the capacity is
++ * that charge divided by the share the ocv says is gone, blended half way
++ * into the current value. charge_full is writable so userspace can keep the
++ * learned value across reboots.
 + */
 +
++#include <linux/delay.h>
 +#include <linux/i2c.h>
++#include <linux/ktime.h>
 +#include <linux/mod_devicetable.h>
 +#include <linux/module.h>
++#include <linux/mutex.h>
 +#include <linux/power_supply.h>
 +#include <linux/property.h>
 +
 +#define OZ8806_REG_NTC		0x0c
 +#define OZ8806_REG_VCELL	0x0e
 +#define OZ8806_REG_CURRENT	0x12
++#define OZ8806_REG_CAR		0x14
 +
 +#define OZ8806_VLSB_UV		2500	/* adc step for vcell and ntc */
 +#define OZ8806_ILSB_NV		7810	/* current adc step across rsense */
++#define OZ8806_CAR_LSB_NVH	5000	/* car step across rsense, nV*h */
++
++#define OZ8806_READ_TRIES	3
++/* time constant of the ocv smoothing */
++#define OZ8806_OCV_TAU_MS	60000
++/* below this current the ocv estimate corrects the coulomb count */
++#define OZ8806_REST_UA		80000
++#define OZ8806_REST_TAU_MS	(30 * 60 * 1000)
++/* below this ocv state of charge the ocv estimate caps the count */
++#define OZ8806_LOW_PERCENT	5
++/* capacity learning */
++#define OZ8806_LEARN_REST_MS	(5 * 60 * 1000)	/* rest needed before the ocv is used */
++#define OZ8806_LEARN_MAX_PCT	50		/* ocv state of charge at most */
++#define OZ8806_LEARN_MIN_OUT	40		/* percent of capacity taken out at least */
++#define OZ8806_LEARN_MAX_IN_UAH	20000		/* charge put back that ends the session */
++#define OZ8806_FCC_MIN_PCT	50		/* plausible capacity, percent of the */
++#define OZ8806_FCC_MAX_PCT	110		/* design value at the charge voltage */
 +
 +/* ntc divider as configured by the vendor driver: pull-up to 1.8 V */
 +#define OZ8806_NTC_PULLUP_OHM	24000
@@ -88,16 +143,84 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 +	struct power_supply *psy;
 +	struct power_supply_battery_info *info;
 +	u32 rsense_uohm;
++
++	struct mutex lock;	/* last good values and the ocv filter */
++	s16 last[4];		/* ntc, vcell, current, car */
++	bool have_last[4];
++	int ocv_uv;		/* smoothed open circuit voltage, 0 until known */
++	ktime_t ocv_time;
++
++	/* coulomb counting, valid once have_charge is set */
++	int full_cap;		/* ocv table percent at the charge voltage */
++	s64 fcc_uah;		/* usable full charge */
++	s64 charge_uah;		/* remaining charge */
++	s16 car_prev;
++	bool have_charge;
++	ktime_t charge_time;
++
++	/* capacity learning, see the top of the file */
++	s64 fcc_nominal_uah;	/* design capacity at the charge voltage */
++	bool learning;
++	s64 learn_out_uah;
++	s64 learn_in_uah;
++	s64 rest_ms;
 +};
++
++/* change the full charge capacity, keeping the percentage; lock held */
++static void oz8806_set_fcc(struct oz8806 *oz, s64 fcc_uah)
++{
++	oz->charge_uah = div_s64(oz->charge_uah * fcc_uah, oz->fcc_uah);
++	oz->fcc_uah = fcc_uah;
++}
++
++static bool oz8806_fcc_plausible(struct oz8806 *oz, s64 fcc_uah)
++{
++	return fcc_uah >= div_s64(oz->fcc_nominal_uah * OZ8806_FCC_MIN_PCT, 100) &&
++	       fcc_uah <= div_s64(oz->fcc_nominal_uah * OZ8806_FCC_MAX_PCT, 100);
++}
++
++static int oz8806_slot(u8 reg)
++{
++	switch (reg) {
++	case OZ8806_REG_NTC:
++		return 0;
++	case OZ8806_REG_VCELL:
++		return 1;
++	case OZ8806_REG_CURRENT:
++		return 2;
++	default:
++		return 3;
++	}
++}
 +
 +static int oz8806_read_s16(struct oz8806 *oz, u8 reg, s16 *val)
 +{
-+	int ret = i2c_smbus_read_word_data(oz->client, reg);
++	int slot = oz8806_slot(reg);
++	int i, ret;
 +
-+	if (ret < 0)
-+		return ret;
-+	*val = (s16)ret;
-+	return 0;
++	for (i = 0; i < OZ8806_READ_TRIES; i++) {
++		if (i)
++			usleep_range(1000, 2000);
++		ret = i2c_smbus_read_word_data(oz->client, reg);
++		if (ret >= 0)
++			break;
++	}
++
++	mutex_lock(&oz->lock);
++	if (ret >= 0) {
++		*val = (s16)ret;
++		oz->last[slot] = *val;
++		oz->have_last[slot] = true;
++		ret = 0;
++	} else if (oz->have_last[slot]) {
++		dev_warn_ratelimited(&oz->client->dev,
++			"reg 0x%02x: read failed %d times (%d), using the last value\n",
++			reg, OZ8806_READ_TRIES, ret);
++		*val = oz->last[slot];
++		ret = 0;
++	}
++	mutex_unlock(&oz->lock);
++	return ret;
 +}
 +
 +/* vcell and ntc: 12 bit signed value in the upper bits */
@@ -157,12 +280,37 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 +	return 0;
 +}
 +
-+static int oz8806_capacity(struct oz8806 *oz, int *percent)
++/* ocv state of charge rescaled so the charge voltage reads 100 */
++static int oz8806_ocv_percent(struct oz8806 *oz, int ocv_uv)
 +{
-+	int uv, ua, ret, ocv;
-+	s64 drop;
++	int cap = power_supply_batinfo_ocv2cap(oz->info, ocv_uv, 25);
 +
-+	if (!oz->info || !oz->info->ocv_table_size[0])
++	return clamp(cap * 100 / oz->full_cap, 0, 100);
++}
++
++static bool oz8806_charger_full(struct oz8806 *oz)
++{
++	union power_supply_propval val;
++
++	if (power_supply_get_property_from_supplier(oz->psy,
++			POWER_SUPPLY_PROP_ONLINE, &val) || !val.intval)
++		return false;
++	if (power_supply_get_property_from_supplier(oz->psy,
++			POWER_SUPPLY_PROP_STATUS, &val))
++		return false;
++	return val.intval == POWER_SUPPLY_STATUS_FULL;
++}
++
++/* bring the filtered ocv and the coulomb count up to date */
++static int oz8806_update(struct oz8806 *oz)
++{
++	int uv, ua, ocv, ocv_pct, ret;
++	s16 car;
++	s64 drop, dt, target;
++	ktime_t now;
++	bool full;
++
++	if (!oz->info || !oz->info->ocv_table_size[0] || !oz->full_cap)
 +		return -ENODATA;
 +	ret = oz8806_read_adc_uv(oz, OZ8806_REG_VCELL, &uv);
 +	if (ret)
@@ -170,10 +318,132 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 +	ret = oz8806_read_current_ua(oz, &ua);
 +	if (ret)
 +		return ret;
++	ret = oz8806_read_s16(oz, OZ8806_REG_CAR, &car);
++	if (ret)
++		return ret;
++	full = oz8806_charger_full(oz);
++
 +	/* remove the ir drop: discharging pulls the terminal voltage down */
 +	drop = div_s64((s64)ua * oz->info->factory_internal_resistance_uohm, 1000000);
 +	ocv = uv - (int)drop;
-+	*percent = clamp(power_supply_batinfo_ocv2cap(oz->info, ocv, 25), 0, 100);
++
++	mutex_lock(&oz->lock);
++	now = ktime_get_boottime();
++
++	/*
++	 * first order low pass over time: the voltage and current reads are two
++	 * transactions, so a load step often lands in only one of them and the
++	 * ir correction overshoots. after a long gap (boot, resume) the new
++	 * estimate is taken as is.
++	 */
++	dt = ktime_ms_delta(now, oz->ocv_time);
++	if (!oz->ocv_uv || dt >= OZ8806_OCV_TAU_MS)
++		oz->ocv_uv = ocv;
++	else if (dt > 0)
++		oz->ocv_uv += (int)div_s64((s64)(ocv - oz->ocv_uv) * dt,
++					   OZ8806_OCV_TAU_MS);
++	oz->ocv_time = now;
++	ocv_pct = oz8806_ocv_percent(oz, oz->ocv_uv);
++	target = div_s64(oz->fcc_uah * ocv_pct, 100);
++
++	if (!oz->have_charge) {
++		oz->charge_uah = target;
++		oz->have_charge = true;
++	} else {
++		/* s16 difference handles the counter wrapping */
++		s64 delta = (s64)(s16)(car - oz->car_prev) *
++			    OZ8806_CAR_LSB_NVH * 1000 / oz->rsense_uohm;
++
++		oz->charge_uah += delta;
++		dt = ktime_ms_delta(now, oz->charge_time);
++
++		/*
++		 * rest: small current now, and a small average over the interval
++		 * (the counter covers suspend, when nobody reads the current)
++		 */
++		if (abs(ua) < OZ8806_REST_UA && dt > 0 &&
++		    abs(div_s64(delta * 3600000, dt)) < OZ8806_REST_UA)
++			oz->rest_ms += dt;
++		else
++			oz->rest_ms = 0;
++
++		if (oz->learning) {
++			if (delta < 0)
++				oz->learn_out_uah -= delta;
++			else
++				oz->learn_in_uah += delta;
++			if (oz->learn_in_uah > OZ8806_LEARN_MAX_IN_UAH)
++				oz->learning = false;
++		}
++		if (oz->learning && oz->rest_ms >= OZ8806_LEARN_REST_MS &&
++		    ocv_pct <= OZ8806_LEARN_MAX_PCT &&
++		    oz->learn_out_uah >= div_s64(oz->fcc_uah * OZ8806_LEARN_MIN_OUT, 100)) {
++			s64 learned = div_s64(oz->learn_out_uah * 100, 100 - ocv_pct);
++
++			if (oz8806_fcc_plausible(oz, learned)) {
++				s64 fcc = oz->fcc_uah + div_s64(learned - oz->fcc_uah, 2);
++
++				dev_info(&oz->client->dev,
++					 "learned capacity %lld mAh (%lld out, ocv %d%%), full charge now %lld mAh\n",
++					 learned / 1000, oz->learn_out_uah / 1000, ocv_pct,
++					 fcc / 1000);
++				oz8806_set_fcc(oz, fcc);
++				target = div_s64(oz->fcc_uah * ocv_pct, 100);
++			} else {
++				dev_info(&oz->client->dev,
++					 "ignored implausible capacity %lld mAh\n", learned / 1000);
++			}
++			oz->learning = false;
++		}
++
++		if (abs(ua) < OZ8806_REST_UA && dt > 0) {
++			if (dt >= OZ8806_REST_TAU_MS)
++				oz->charge_uah = target;
++			else
++				oz->charge_uah += div_s64((target - oz->charge_uah) * dt,
++							  OZ8806_REST_TAU_MS);
++		}
++		if (ocv_pct < OZ8806_LOW_PERCENT && oz->charge_uah > target)
++			oz->charge_uah = target;
++	}
++	oz->car_prev = car;
++	oz->charge_time = now;
++
++	if (full) {
++		oz->charge_uah = oz->fcc_uah;
++		/* (re)start a learning session from full */
++		oz->learning = true;
++		oz->learn_out_uah = 0;
++		oz->learn_in_uah = 0;
++	} else if (ua > 0)
++		/* 100% only once the charger says so */
++		oz->charge_uah = min(oz->charge_uah, div_s64(oz->fcc_uah * 99, 100));
++	oz->charge_uah = clamp_t(s64, oz->charge_uah, 0, oz->fcc_uah);
++	mutex_unlock(&oz->lock);
++	return 0;
++}
++
++static int oz8806_capacity(struct oz8806 *oz, int *percent)
++{
++	int ret = oz8806_update(oz);
++
++	if (ret)
++		return ret;
++	mutex_lock(&oz->lock);
++	*percent = (int)div_s64(oz->charge_uah * 100 + oz->fcc_uah / 2, oz->fcc_uah);
++	mutex_unlock(&oz->lock);
++	return 0;
++}
++
++static int oz8806_charge(struct oz8806 *oz, enum power_supply_property psp, int *uah)
++{
++	int ret = oz8806_update(oz);
++
++	if (ret)
++		return ret;
++	mutex_lock(&oz->lock);
++	*uah = (int)(psp == POWER_SUPPLY_PROP_CHARGE_NOW ? oz->charge_uah : oz->fcc_uah);
++	mutex_unlock(&oz->lock);
 +	return 0;
 +}
 +
@@ -228,6 +498,9 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 +		return oz8806_read_temp(oz, &val->intval);
 +	case POWER_SUPPLY_PROP_CAPACITY:
 +		return oz8806_capacity(oz, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		return oz8806_charge(oz, psp, &val->intval);
 +	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
 +		if (!oz->info || oz->info->charge_full_design_uah < 0)
 +			return -ENODATA;
@@ -256,10 +529,38 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 +	POWER_SUPPLY_PROP_CURRENT_NOW,
 +	POWER_SUPPLY_PROP_TEMP,
 +	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
 +	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 +	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
 +	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
 +};
++
++static int oz8806_set_property(struct power_supply *psy,
++			       enum power_supply_property psp,
++			       const union power_supply_propval *val)
++{
++	struct oz8806 *oz = power_supply_get_drvdata(psy);
++	int ret = 0;
++
++	if (psp != POWER_SUPPLY_PROP_CHARGE_FULL)
++		return -EINVAL;
++	if (!oz->fcc_uah)
++		return -ENODATA;
++	mutex_lock(&oz->lock);
++	if (oz8806_fcc_plausible(oz, val->intval))
++		oz8806_set_fcc(oz, val->intval);
++	else
++		ret = -ERANGE;
++	mutex_unlock(&oz->lock);
++	return ret;
++}
++
++static int oz8806_property_is_writeable(struct power_supply *psy,
++					enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CHARGE_FULL;
++}
 +
 +static const struct power_supply_desc oz8806_desc = {
 +	.name = "battery",
@@ -267,6 +568,8 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 +	.properties = oz8806_props,
 +	.num_properties = ARRAY_SIZE(oz8806_props),
 +	.get_property = oz8806_get_property,
++	.set_property = oz8806_set_property,
++	.property_is_writeable = oz8806_property_is_writeable,
 +};
 +
 +static int oz8806_probe(struct i2c_client *client)
@@ -280,6 +583,9 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 +	if (!oz)
 +		return -ENOMEM;
 +	oz->client = client;
++	ret = devm_mutex_init(dev, &oz->lock);
++	if (ret)
++		return ret;
 +
 +	oz->rsense_uohm = 10000;
 +	device_property_read_u32(dev, "o2micro,rsense-micro-ohms", &oz->rsense_uohm);
@@ -301,6 +607,21 @@ simple-battery OCV table. Reverse engineered from the register use of the vendor
 +	if (ret) {
 +		dev_warn(dev, "no monitored-battery info (%d), capacity unavailable\n", ret);
 +		oz->info = NULL;
++	} else if (oz->info->ocv_table_size[0] && oz->info->charge_full_design_uah > 0) {
++		int cv = oz->info->constant_charge_voltage_max_uv;
++
++		if (cv <= 0)
++			cv = oz->info->voltage_max_design_uv;
++		oz->full_cap = power_supply_batinfo_ocv2cap(oz->info, cv, 25);
++		if (oz->full_cap > 0) {
++			oz->fcc_uah = div_s64((s64)oz->info->charge_full_design_uah *
++					      oz->full_cap, 100);
++			oz->fcc_nominal_uah = oz->fcc_uah;
++			dev_info(dev, "full at %d mV = %d%% of design, %lld mAh\n",
++				 cv / 1000, oz->full_cap, oz->fcc_uah / 1000);
++		} else {
++			oz->full_cap = 0;
++		}
 +	}
 +
 +	dev_info(dev, "cell %d mV\n", uv / 1000);

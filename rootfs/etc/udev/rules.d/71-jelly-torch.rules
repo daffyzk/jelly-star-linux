@@ -1,0 +1,3 @@
+# let the video group (the phone's user) switch the flashlight, for the red
+# key daemon, which runs as the user (jelly-redkey)
+SUBSYSTEM=="leds", KERNEL=="*:torch", RUN+="/bin/chgrp video /sys%p/brightness", RUN+="/bin/chmod g+w /sys%p/brightness"

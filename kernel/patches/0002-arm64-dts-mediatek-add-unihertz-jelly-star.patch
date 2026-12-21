@@ -1,7 +1,7 @@
 Subject: arm64: dts: mediatek: add the Unihertz Jelly Star
 
 Board devicetree for the Unihertz Jelly Star (MT6789): display, touch, charger,
-gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder.
+gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster.
 Also labels the VDEC power domain in mt6789.dtsi.
 ---
 --- a/arch/arm64/boot/dts/mediatek/Makefile
@@ -27,7 +27,7 @@ Also labels the VDEC power domain in mt6789.dtsi.
  						         <&vdecsys CLK_VDE2_VDEC_CKEN>,
 --- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
-@@ -0,0 +1,1156 @@
+@@ -0,0 +1,1210 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Unihertz Jelly Star (MT6789 / Helio G99), stage A bring-up.
@@ -42,6 +42,7 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +
 +#include <dt-bindings/input/input.h>
 +#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/leds/common.h>
 +#include <dt-bindings/interrupt-controller/arm-gic.h>
 +#include <dt-bindings/interrupt-controller/irq.h>
 +#include <dt-bindings/usb/pd.h>
@@ -96,6 +97,8 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		charge-full-design-microamp-hours = <2040000>;
 +		voltage-min-design-microvolt = <3400000>;
 +		voltage-max-design-microvolt = <4400000>;
++		/* the rt9471 charges to 4.20 V (old cell, kept on purpose); the gauge calls that 100% */
++		constant-charge-voltage-max-microvolt = <4200000>;
 +		factory-internal-resistance-micro-ohms = <150000>;
 +		ocv-capacity-celsius = <25>;
 +		ocv-capacity-table-0 = <
@@ -125,6 +128,12 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		brightness-levels = <0 2047>;
 +		num-interpolated-steps = <2047>;
 +		default-brightness-level = <1600>;
++	};
++
++	/* ir blaster led on the top edge, powered from vio28 (always on); /dev/lirc0 */
++	ir-tx {
++		compatible = "pwm-ir-tx";
++		pwms = <&pwm0 0 0>;
 +	};
 +
 +	chosen: chosen {
@@ -821,12 +830,47 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		monitored-battery = <&battery>;
 +		power-supplies = <&charger>;
 +	};
++
++	/* rear dual-tone flash: led1 cool white, led2 warm white (kernel/modules/jelly-flash) */
++	flash-led@63 {
++		compatible = "ti,lm3643";
++		reg = <0x63>;
++	};
 +};
 +
-+/* aw2033 notification led @45 */
++/* aw2033 notification led @45 (front, top left) */
 +&i2c7 {
 +	clock-frequency = <100000>;
 +	status = "okay";
++
++	led-controller@45 {
++		compatible = "awinic,aw2033";
++		reg = <0x45>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		/* all channels at the top of the 4-bit current range (level 15) */
++		led@0 {
++			reg = <0>;
++			color = <LED_COLOR_ID_RED>;
++			function = LED_FUNCTION_STATUS;
++			led-max-microamp = <6375>;
++		};
++
++		led@1 {
++			reg = <1>;
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_STATUS;
++			led-max-microamp = <6375>;
++		};
++
++		led@2 {
++			reg = <2>;
++			color = <LED_COLOR_ID_BLUE>;
++			function = LED_FUNCTION_STATUS;
++			led-max-microamp = <6375>;
++		};
++	};
 +};
 +
 +/* ufs exactly as on the zinwa q25 (stock vcc-supply is vemc here too) */
@@ -879,6 +923,13 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		pins-l1 {
 +			pinmux = <PINMUX_GPIO25__FUNC_GPIO25>;
 +			output-low;
++		};
++	};
++
++	/* the bootloader already leaves GPIO95 in PWM_0 mode */
++	ir_tx_pins: ir-tx-pins {
++		pins-pwm {
++			pinmux = <PINMUX_GPIO95__FUNC_PWM_0>;
 +		};
 +	};
 +
@@ -968,8 +1019,11 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +	status = "okay";
 +};
 +
++/* general pwm: channel 0 drives the ir blaster led (stock irtx_pwm, pwm_ch 0) */
 +&pwm0 {
-+	status = "disabled";
++	pinctrl-names = "default";
++	pinctrl-0 = <&ir_tx_pins>;
++	status = "okay";
 +};
 +
 +/* arm mali-g57 mc2 on panfrost, as on the zinwa q25 (same soc) */

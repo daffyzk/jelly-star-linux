@@ -1,0 +1,20 @@
+#!/bin/sh
+# apply the jelly star's fixes to the installed omamobile shell. runs after
+# every omamobile-shell install or upgrade (pacman hook), safe to run again.
+# a patch that no longer fits (upstream changed that code) is reported and
+# skipped; check whether upstream fixed it.
+dir=/usr/share/jelly/omamobile-patches
+shell=/usr/share/omamobile/shell
+[ -d "$shell" ] || exit 0
+for p in "$dir"/*.patch; do
+	[ -e "$p" ] || continue
+	name=$(basename "$p")
+	if patch -d "$shell" -p1 -R -s -f --dry-run < "$p" >/dev/null 2>&1; then
+		echo "jelly: $name already applied"
+	elif patch -d "$shell" -p1 -s -f --dry-run < "$p" >/dev/null 2>&1; then
+		patch -d "$shell" -p1 -s -f --no-backup-if-mismatch < "$p" && echo "jelly: applied $name"
+	else
+		echo "jelly: $name does not fit this omamobile-shell, skipped" >&2
+	fi
+done
+exit 0

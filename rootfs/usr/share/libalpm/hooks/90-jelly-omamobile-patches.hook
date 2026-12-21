@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = omamobile-shell
+
+[Action]
+Description = Applying Jelly Star fixes to the Omamobile shell...
+When = PostTransaction
+Exec = /usr/lib/jelly/jelly-omamobile-patches

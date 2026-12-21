@@ -1,0 +1,12 @@
+# the replacement gt917s panel has three capacitive buttons under the screen.
+# the goodix driver reports them as meta and f1-f6 (f1 opens chrome's help),
+# and the omamobile shell does not use them: switch them all off.
+# apply: systemd-hwdb update && udevadm trigger -s input
+evdev:name:Goodix Capacitive TouchScreen:*
+ KEYBOARD_KEY_0=reserved
+ KEYBOARD_KEY_1=reserved
+ KEYBOARD_KEY_2=reserved
+ KEYBOARD_KEY_3=reserved
+ KEYBOARD_KEY_4=reserved
+ KEYBOARD_KEY_5=reserved
+ KEYBOARD_KEY_6=reserved

@@ -1,0 +1,21 @@
+#!/bin/sh
+# keep the battery capacity the oz8806 driver learns across reboots.
+# usage: jelly-battery-capacity restore|save
+f=/sys/class/power_supply/battery/charge_full
+state=/var/lib/jelly/battery-charge-full
+[ -w "$f" ] || exit 0
+case "$1" in
+restore)
+	# the driver refuses implausible values (-ERANGE), keep its default then
+	[ -s "$state" ] && cat "$state" > "$f" 2>/dev/null
+	;;
+save)
+	mkdir -p "${state%/*}"
+	cat "$f" > "$state.new" && mv "$state.new" "$state"
+	;;
+*)
+	echo "usage: $0 restore|save" >&2
+	exit 2
+	;;
+esac
+exit 0

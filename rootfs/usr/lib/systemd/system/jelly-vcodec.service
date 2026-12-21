@@ -1,0 +1,14 @@
+[Unit]
+Description=Jelly Star hardware video decoder (vpud daemon in its android chroot)
+ConditionPathExists=/opt/android-vpud/vendor/bin/v3avpud.mt6789
+Wants=jelly-logdw.service
+After=jelly-logdw.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/jelly-vcodec-start
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

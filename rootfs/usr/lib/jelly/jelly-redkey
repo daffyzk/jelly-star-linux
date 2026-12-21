@@ -1,0 +1,147 @@
+#!/usr/bin/python3
+# the jelly star's red programmable key (KEY_PROG1 on the mt6779 keypad).
+# runs as the user (systemd --user), so commands start inside the session.
+# the keypad is read, not grabbed, so the volume keys keep working.
+#
+# actions come from ~/.config/jelly/redkey.json, reread when it changes:
+#   {"single": "none", "double": "torch", "hold": "exec:omarchy-cmd-screenshot"}
+# an action is "none", "torch" (white:torch, the led the omamobile torch tile
+# drives) or "exec:<shell command>". docs/red-key.md has more. a settings page
+# in the shell could write this file later; the daemon would not change.
+import glob
+import json
+import os
+import select
+import struct
+import subprocess
+import time
+
+KEY_PROG1 = 148
+EV_KEY = 1
+DOUBLE_TAP_S = 0.4
+HOLD_S = 0.8
+TORCH = "/sys/class/leds/white:torch"
+CONFIG = os.path.expanduser("~/.config/jelly/redkey.json")
+DEFAULTS = {"single": "none", "double": "torch", "hold": "none"}
+EVENT = struct.Struct("qqHHi")
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+class Config:
+    def __init__(self):
+        self.mtime = None
+        self.actions = dict(DEFAULTS)
+
+    def get(self, gesture):
+        try:
+            mtime = os.stat(CONFIG).st_mtime
+        except OSError:
+            mtime = None
+        if mtime != self.mtime:
+            self.mtime = mtime
+            self.actions = dict(DEFAULTS)
+            if mtime is not None:
+                try:
+                    with open(CONFIG) as f:
+                        data = json.load(f)
+                    for k in DEFAULTS:
+                        if isinstance(data.get(k), str):
+                            self.actions[k] = data[k]
+                    log("config loaded:", self.actions)
+                except (OSError, ValueError) as e:
+                    log("config ignored (%s), using defaults" % e)
+        return self.actions.get(gesture, "none")
+
+
+def keypad():
+    for d in glob.glob("/sys/class/input/event*"):
+        try:
+            with open(d + "/device/name") as f:
+                if f.read().strip() == "mt6779-keypad":
+                    return "/dev/input/" + os.path.basename(d)
+        except OSError:
+            pass
+    return None
+
+
+def toggle_torch():
+    try:
+        with open(TORCH + "/brightness") as f:
+            on = int(f.read()) > 0
+        with open(TORCH + "/max_brightness") as f:
+            full = f.read().strip()
+        with open(TORCH + "/brightness", "w") as f:
+            f.write("0" if on else full)
+    except OSError as e:
+        log("torch:", e)
+
+
+def run(action, gesture):
+    if action == "none":
+        return
+    log(gesture, "->", action)
+    if action == "torch":
+        toggle_torch()
+    elif action.startswith("exec:"):
+        subprocess.Popen(["sh", "-c", action[5:]], start_new_session=True,
+                         stdin=subprocess.DEVNULL)
+    else:
+        log("unknown action:", action)
+
+
+def main():
+    dev = None
+    while dev is None:
+        dev = keypad()
+        if dev is None:
+            time.sleep(2)
+    cfg = Config()
+    cfg.get("single")
+    fd = os.open(dev, os.O_RDONLY)
+    down_at = None       # time of the current press, while held
+    held_fired = False
+    pending_single = None  # time a lone tap was released, waiting for a second
+    while True:
+        # wake for the hold threshold and the double tap window
+        deadlines = []
+        if down_at is not None and not held_fired:
+            deadlines.append(down_at + HOLD_S)
+        if pending_single is not None:
+            deadlines.append(pending_single + DOUBLE_TAP_S)
+        timeout = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
+        ready, _, _ = select.select([fd], [], [], timeout)
+        now = time.monotonic()
+        if not ready:
+            if down_at is not None and not held_fired and now - down_at >= HOLD_S:
+                held_fired = True
+                pending_single = None
+                run(cfg.get("hold"), "hold")
+            if pending_single is not None and now - pending_single >= DOUBLE_TAP_S:
+                pending_single = None
+                run(cfg.get("single"), "single")
+            continue
+        data = os.read(fd, EVENT.size * 16)
+        for i in range(0, len(data) - EVENT.size + 1, EVENT.size):
+            _, _, typ, code, val = EVENT.unpack_from(data, i)
+            if typ != EV_KEY or code != KEY_PROG1:
+                continue
+            if val == 1:
+                if pending_single is not None and now - pending_single <= DOUBLE_TAP_S:
+                    pending_single = None
+                    down_at = None
+                    run(cfg.get("double"), "double")
+                    continue
+                down_at = now
+                held_fired = False
+            elif val == 0 and down_at is not None:
+                if not held_fired:
+                    # a tap: single, unless a second one follows in time
+                    pending_single = now
+                down_at = None
+
+
+if __name__ == "__main__":
+    main()

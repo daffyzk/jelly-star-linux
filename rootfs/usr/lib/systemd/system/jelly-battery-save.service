@@ -1,0 +1,7 @@
+[Unit]
+Description=Jelly Star: save the learned battery capacity
+ConditionPathExists=/sys/class/power_supply/battery/charge_full
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/jelly/jelly-battery-capacity save

@@ -6,6 +6,16 @@ set -e
 lsmod | grep -q '^jelly_vcu ' || insmod /usr/lib/jelly/jelly-vcu.ko
 lsmod | grep -q '^jelly_vcodec_dec ' || insmod /usr/lib/jelly/jelly-vcodec-dec.ko
 for m in dev proc sys; do mountpoint -q $R/$m || mount --bind /$m $R/$m; done
+# the daemon reads its feature fuses from chosen/atag,devinfo, which the bootloader adds to the
+# android device tree but not to ours; without it, decoding stops at 720p. give the chroot a
+# zero blob (no feature fused off). rslave keeps the overlay from reaching the host's /sys.
+c=$R/sys/firmware/devicetree/base/chosen
+if [ ! -e /sys/firmware/devicetree/base/chosen/atag,devinfo ] && ! mountpoint -q $c; then
+	mount --make-rslave $R/sys
+	mount -t tmpfs -o size=64k,mode=755 jelly-chosen $c
+	for f in /sys/firmware/devicetree/base/chosen/*; do [ -f "$f" ] && cp "$f" $c/; done
+	head -c 404 /dev/zero > $c/atag,devinfo
+fi
 ln -sf v3avpud.mt6789 $R/vendor/bin/v3avpud
 pidof v3avpud >/dev/null && exit 0
 export LD_LIBRARY_PATH=/vendor/lib/mt6789:/vendor/lib:/vendor/lib/vndk:/system/lib

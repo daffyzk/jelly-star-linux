@@ -2313,9 +2313,8 @@ mm_map:
 
 		if (jvc_is_plain_vb_buffer(src_vb, pa_start, length) ||
 			jvc_is_plain_vb_buffer(dst_vb, pa_start, length)) {
-			if (pa_start_base < MAP_SHMEM_MM_CACHEABLE_BASE)
-				vma->vm_page_prot =
-					pgprot_writecombine(vma->vm_page_prot);
+			/* jelly: always write-combined, see below */
+			vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 			if (remap_pfn_range(vma, vma->vm_start, pa_start >> PAGE_SHIFT,
 				length, vma->vm_page_prot))
 				return -EAGAIN;
@@ -2331,10 +2330,14 @@ mm_map:
 			vma->vm_ops = &mtk_vcu_buf_vm_ops;
 			vma->vm_private_data = ret;
 			vma->vm_file = file;
-			/* no iommu on this board: dma address == physical address */
-			if (pa_start_base < MAP_SHMEM_MM_CACHEABLE_BASE)
-				vma->vm_page_prot =
-					pgprot_writecombine(vma->vm_page_prot);
+			/*
+			 * no iommu on this board: dma address == physical address.
+			 * jelly: map write-combined even when the daemon asks for a cacheable
+			 * buffer. its cache flush ioctls end in dma-contig syncs, which do nothing
+			 * for these coherent cma buffers, so the decoder read stale data from
+			 * cached writes (random "Decode Error ... at MC" and isr timeouts).
+			 */
+			vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 			if (remap_pfn_range(vma, vma->vm_start, pa_start >> PAGE_SHIFT,
 				length, vma->vm_page_prot))
 				return -EAGAIN;

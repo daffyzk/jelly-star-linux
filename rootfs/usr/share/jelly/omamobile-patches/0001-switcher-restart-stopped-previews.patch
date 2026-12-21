@@ -1,0 +1,60 @@
+Subject: switcher: start a card's live copy again after it stops
+
+Against omamobile-shell 0.2.181 (github.com/derekross/omamobile), paths
+relative to /usr/share/omamobile/shell. Applied on the phone by
+/usr/lib/jelly/jelly-omamobile-patches (pacman hook after each upgrade).
+---
+--- a/plugins/omamobile.switcher/Switcher.qml
++++ b/plugins/omamobile.switcher/Switcher.qml
+@@ -386,14 +386,50 @@ Item {
+           opacity: 1 - Math.min(0.8, Math.abs(drag.lift) / height)
+ 
+           ScreencopyView {
++            id: copy
+             anchors.fill: parent
+             anchors.margins: card.border.width
+             // No live copy of a window that is about to be closed: with the copy
+             // still running, the compositor ended it with the window and the
+             // shell's next request was a protocol error, which took the whole
+             // shell down (it restarted, home screen and all).
+-            captureSource: root.opened && !root.closingAll && !card.closing ? slot.modelData : null
++            captureSource: root.opened && !root.closingAll && !card.closing && !restarting ? slot.modelData : null
+             live: true
++
++            // A copy that fails is dropped for good and the card goes blank.
++            // Hyprland fails a frame when the window changes size mid copy,
++            // which Chromium and Electron windows do as the on-screen keyboard
++            // closes (opening recent apps closes it). Start the copy again, a
++            // few times at most, when it loses its picture or never gets one.
++            property bool restarting: false
++            property int restarts: 0
++            readonly property bool wanted: root.opened && !root.closingAll && !card.closing
++            function restartCopy() {
++              if (!wanted || restarting || restarts >= 5) return
++              if (ToplevelManager.toplevels.values.indexOf(slot.modelData) < 0) return
++              restarts++
++              restarting = true
++              restartTimer.restart()
++            }
++            onHasContentChanged: {
++              if (hasContent) restarts = 0
++              else if (!restarting) restartCopy()
++            }
++            onWantedChanged: if (!wanted) restarts = 0
++
++            Timer {
++              id: restartTimer
++              interval: 300
++              onTriggered: copy.restarting = false
++            }
++
++            // No first picture within a second: try again.
++            Timer {
++              interval: 1000
++              repeat: true
++              running: copy.wanted && !copy.restarting && !copy.hasContent && copy.restarts < 5
++              onTriggered: copy.restartCopy()
++            }
+           }
+ 
+           // Tap to switch; hold for "Show with…" and "Move to its own screen".

@@ -36,6 +36,9 @@ void mtk_dec_init_ctx_pm(struct mtk_vcodec_ctx *ctx)
 	ctx->input_driven = 0;
 }
 
+static struct clk *jelly_mm_bus_clk;
+static void jelly_mm_bus_init(void);
+
 int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
 {
 	int ret = 0;
@@ -103,6 +106,15 @@ int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
 			clks_data->lat_clks[clks_data->lat_clks_len].clk_id = clk_id;
 			clks_data->lat_clks[clks_data->lat_clks_len].clk_name = clk_name;
 			clks_data->lat_clks_len++;
+		} else {
+			/*
+			 * jelly: mainline clock names (vdec_sel, vdec_cken, ...) carry none of the
+			 * vendor prefixes; without this they were never enabled and the decoder
+			 * ran unclocked. enable them as main clocks, in device tree order.
+			 */
+			clks_data->main_clks[clks_data->main_clks_len].clk_id = clk_id;
+			clks_data->main_clks[clks_data->main_clks_len].clk_name = clk_name;
+			clks_data->main_clks_len++;
 		}
 		clk_id++;
 	}
@@ -137,6 +149,13 @@ int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
 	}
 
 	pm_runtime_enable(&pdev->dev);
+	/*
+	 * jelly: keep the vdec power domain on for as long as the driver is bound; clocks are
+	 * still gated per session.
+	 */
+	if (pm_runtime_resume_and_get(&pdev->dev))
+		mtk_v4l2_err("jelly: could not power the vdec domain");
+	jelly_mm_bus_init();
 #endif
 
 	return ret;
@@ -148,7 +167,12 @@ void mtk_vcodec_release_dec_pm(struct mtk_vcodec_dev *dev)
 	mutex_lock(&dev->dec_dvfs_mutex);
 	mutex_unlock(&dev->dec_dvfs_mutex);
 #endif
+	pm_runtime_put_sync(dev->pm.dev);
 	pm_runtime_disable(dev->pm.dev);
+	if (jelly_mm_bus_clk) {
+		clk_put(jelly_mm_bus_clk);
+		jelly_mm_bus_clk = NULL;
+	}
 }
 
 void mtk_vcodec_dec_pw_on(struct mtk_vcodec_pm *pm, int hw_id)
@@ -338,6 +362,55 @@ static void mtk_vdec_hw_break(struct mtk_vcodec_dev *dev, int hw_id)
 	}
 }
 
+/*
+ * jelly: the vdec reaches dram through the display smi (smi_common_disp), clocked from
+ * disp_sel. on android the iommu/smi drivers kept that clock up; here only the display
+ * holds it, so with the screen off every vdec register reads 0x000107b0 and decoding
+ * stalls. hold disp_sel ourselves while the decoder is clocked. enabling the smi_common
+ * node instead breaks the display (it gates the smi clocks the display never refcounted).
+ */
+static void jelly_mm_bus_init(void)
+{
+	struct of_phandle_args args = { .args_count = 1, .args = { 99 /* CLK_TOP_DISP_SEL */ } };
+
+	args.np = of_find_compatible_node(NULL, NULL, "mediatek,mt6789-topckgen");
+	if (!args.np) {
+		pr_err("jelly-vdec: no topckgen node\n");
+		return;
+	}
+	jelly_mm_bus_clk = of_clk_get_from_provider(&args);
+	of_node_put(args.np);
+	if (IS_ERR(jelly_mm_bus_clk)) {
+		pr_err("jelly-vdec: no disp_sel clock (%ld)\n", PTR_ERR(jelly_mm_bus_clk));
+		jelly_mm_bus_clk = NULL;
+	}
+}
+
+/*
+ * jelly: larb4 (the vdec smi local arbiter, 0x1602e000) resets with the mmu bit set on every
+ * port, so all decoder dma goes through the m4u iommu, which nothing programs here: the
+ * bitstream fetch fails ("Fail to Fetch Barrel shifter"). put the 12 vdec ports in bypass
+ * after every power-up (physical addresses; buffers come from cma below 4 gb). the larb
+ * driver that would do this does not probe on this board (no smi_common).
+ */
+#define JELLY_LARB4_BASE	0x1602e000
+#define JELLY_LARB_NONSEC_CON(p)	(0x380 + 4 * (p))
+#define JELLY_LARB4_PORTS	12
+
+static void jelly_larb4_bypass(void)
+{
+	void __iomem *larb = ioremap(JELLY_LARB4_BASE, 0x1000);
+	int p;
+
+	if (!larb)
+		return;
+	for (p = 0; p < JELLY_LARB4_PORTS; p++)
+		writel(readl(larb + JELLY_LARB_NONSEC_CON(p)) & ~BIT(0),
+		       larb + JELLY_LARB_NONSEC_CON(p));
+	pr_debug("jelly-vdec: larb4 port0 now %08x\n", readl(larb + JELLY_LARB_NONSEC_CON(0)));
+	iounmap(larb);
+}
+
 void mtk_vcodec_dec_clock_on(struct mtk_vcodec_pm *pm, int hw_id)
 {
 
@@ -358,6 +431,16 @@ void mtk_vcodec_dec_clock_on(struct mtk_vcodec_pm *pm, int hw_id)
 	time_check_start(MTK_FMT_DEC, hw_id);
 
 	clks_data = &pm->vdec_clks_data;
+
+	/*
+	 * jelly: on android the vdec power domain came up through mtk_smi_larb_get (larb4 sits
+	 * in it). the larb driver does not probe here (no smi_common), so power the domain
+	 * through our own device's runtime pm; mtk_vcodec_dec_clock_off drops it again.
+	 */
+	if (pm_runtime_resume_and_get(pm->dev))
+		mtk_v4l2_err("jelly: vdec power domain on failed");
+	if (jelly_mm_bus_clk && clk_prepare_enable(jelly_mm_bus_clk))
+		mtk_v4l2_err("jelly: disp_sel on failed");
 
 	for (larb_index = 0; larb_index < MTK_VDEC_MAX_LARB_COUNT; larb_index++) {
 		if (pm->larbvdecs[larb_index]) {
@@ -425,6 +508,7 @@ void mtk_vcodec_dec_clock_on(struct mtk_vcodec_pm *pm, int hw_id)
 		dev->dec_is_power_on[hw_id] = true;
 		spin_unlock_irqrestore(&dev->dec_power_lock[hw_id], flags);
 	}
+	jelly_larb4_bypass();
 
 	if (pm->mtkdev->vdec_hw_ipm == VCODEC_IPM_V2) {
 		mutex_lock(&pm->dec_racing_info_mutex);
@@ -555,6 +639,9 @@ void mtk_vcodec_dec_clock_off(struct mtk_vcodec_pm *pm, int hw_id)
 		if (pm->larbvdecs[larb_index])
 			mtk_smi_larb_put(pm->larbvdecs[larb_index]);
 	}
+	if (jelly_mm_bus_clk)
+		clk_disable_unprepare(jelly_mm_bus_clk);
+	pm_runtime_put_sync(pm->dev);
 
 #endif
 }

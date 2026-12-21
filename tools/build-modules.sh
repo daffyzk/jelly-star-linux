@@ -4,7 +4,8 @@
 #   connsys/   vendor wi-fi + bluetooth stack (zinwa q25 drivers/mediatek, GPL), loaded by
 #              rootfs/usr/lib/jelly/jelly-connsys.sh from /usr/lib/jelly/connsys
 #   *.ko       snd-soc-jelly-audio (speaker, mic), jelly_lpm (low-power firmware handshake),
-#              jelly-vcu + jelly-vcodec-dec (video decoder port, work in progress)
+#              jelly-vcu + jelly-vcodec-dec (video decoder port, work in progress),
+#              jelly_flash (rear flash lm3643, torch)
 set -euo pipefail
 top=$(cd "$(dirname "$0")/.." && pwd)
 ksrc=$top/build/linux-7.3.3
@@ -25,7 +26,7 @@ for m in btif_drv connadp connfem conn_md_drv ccci_util_lib ccmni ccci_auxadc cc
 done
 
 # our modules: built from a copy under out/, so the repo stays free of build output
-for m in jelly-audio jelly-lpm jelly-vcodec; do
+for m in jelly-audio jelly-lpm jelly-vcodec jelly-flash; do
 	w=$top/out/modsrc/$m
 	rm -rf "$w"
 	mkdir -p "$(dirname "$w")"

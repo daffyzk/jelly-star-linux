@@ -1,0 +1,6 @@
+# replaces the feedbackd package's rules of the same name:
+# - the arch package ships fbd-ledctrl as /usr/lib/fbd-ledctrl, but its rules
+#   call /usr/libexec/fbd-ledctrl, so feedbackd never gets the leds
+# - only the front status led (aw2033) is handed to feedbackd; the rear
+#   flash (*:torch) stays with the torch tile instead of flashing on events
+SUBSYSTEM=="leds", DEVPATH=="*/*:status", ENV{FEEDBACKD_TYPE}="led", RUN{builtin}+="kmod load ledtrig-pattern", RUN+="/usr/lib/fbd-ledctrl -p %S%p -t pattern -G feedbackd"

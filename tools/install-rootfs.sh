@@ -66,14 +66,26 @@ cp -a "$out/modroot/lib/modules" "$ov/lib/"
 rel=$(ls "$ov/lib/modules")
 rm -f "$ov/lib/modules/$rel/build" "$ov/lib/modules/$rel/source"
 mkdir -p "$ov/lib/modules/$rel/extra"
-cp "$out/jelly-modules/snd-soc-jelly-audio.ko" "$out/jelly-modules/jelly_lpm.ko" "$ov/lib/modules/$rel/extra/"
+cp "$out/jelly-modules/snd-soc-jelly-audio.ko" "$out/jelly-modules/jelly_lpm.ko" "$out/jelly-modules/jelly_flash.ko" "$ov/lib/modules/$rel/extra/"
 cp "$out/jelly-modules/jelly-vcu.ko" "$out/jelly-modules/jelly-vcodec-dec.ko" "$ov/usr/lib/jelly/"
+cp "$top/tools/vcodec/logdw.py" "$ov/usr/lib/jelly/"
 cp "$out/jelly-modules/connsys/"*.ko "$ov/usr/lib/jelly/connsys/"
 cp "$top/private/firmware/"* "$ov/lib/firmware/"
 cp "$pubkey" "$ov/root/.ssh/authorized_keys"
 # the initramfs falls back to its telnet shell after two boots that never reach this unit
 mkdir -p "$ov/etc/systemd/system/multi-user.target.wants"
 ln -s /usr/lib/systemd/system/jelly-boot-ok.service "$ov/etc/systemd/system/multi-user.target.wants/"
+# video decoder: both units skip themselves until the android root exists (docs/video-decoder.md)
+for u in jelly-logdw jelly-vcodec; do
+	ln -s /usr/lib/systemd/system/$u.service "$ov/etc/systemd/system/multi-user.target.wants/"
+done
+# red key: actions from ~/.config/jelly/redkey.json (docs/red-key.md), a user service
+mkdir -p "$ov/etc/systemd/user/graphical-session.target.wants"
+ln -s /usr/lib/systemd/user/jelly-redkey.service "$ov/etc/systemd/user/graphical-session.target.wants/"
+# battery: keep the capacity the gauge driver learns across reboots
+ln -s /usr/lib/systemd/system/jelly-battery.service "$ov/etc/systemd/system/multi-user.target.wants/"
+mkdir -p "$ov/etc/systemd/system/timers.target.wants"
+ln -s /usr/lib/systemd/system/jelly-battery-save.timer "$ov/etc/systemd/system/timers.target.wants/"
 chmod 700 "$ov/root/.ssh"
 chmod 600 "$ov/root/.ssh/authorized_keys" "$ov/lib/firmware/"*
 tar -C "$ov" --owner=0 --group=0 --numeric-owner -czf "$srv/overlay.tgz" .

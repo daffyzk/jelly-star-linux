@@ -160,6 +160,12 @@ static void set_vdec_vcp_data(struct mtk_vcodec_ctx *ctx, enum vcp_reserve_mem_i
 	}
 }
 
+/* jelly: with one plane the daemon reports its single-buffer M21S, the same layout as contiguous MM21 */
+static unsigned int jelly_cap_fourcc(unsigned int fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_MT21S ? V4L2_PIX_FMT_MM21 : fourcc;
+}
+
 static void get_supported_format(struct mtk_vcodec_ctx *ctx)
 {
 	unsigned int i;
@@ -199,6 +205,12 @@ static void get_supported_format(struct mtk_vcodec_ctx *ctx)
 			if (mtk_vdec_formats[i].fourcc == V4L2_PIX_FMT_MM21 &&
 				mtk_vdec_formats[i].type == MTK_FMT_FRAME) {
 				default_cap_fmt_idx = i;
+				/*
+				 * jelly: the decoder always writes chroma right after the padded
+				 * luma in the same buffer (it ignores a second plane address), so
+				 * MM21 is offered as one contiguous plane, as gstreamer accepts it
+				 */
+				mtk_vdec_formats[i].num_planes = 1;
 				break;
 			}
 		}
@@ -417,7 +429,9 @@ static struct vb2_v4l2_buffer *get_free_buffer(struct mtk_vcodec_ctx *ctx)
 			dstbuf->queued_in_vb2, dstbuf->queued_in_v4l2, ctx->input_driven);
 	} else if (dstbuf->used) {
 		for (i = 0; i < free_frame_buffer->num_planes; i++) {
-			fput(free_frame_buffer->fb_base[i].dmabuf->file);
+			/* jelly: plain mmap buffers (gstreamer) have no dma-buf */
+			if (free_frame_buffer->fb_base[i].dmabuf)
+				fput(free_frame_buffer->fb_base[i].dmabuf->file);
 			mtk_v4l2_debug(4, "[Ref cnt] id=%d Ref put dma %p",
 				free_frame_buffer->index, free_frame_buffer->fb_base[i].dmabuf);
 		}
@@ -504,7 +518,8 @@ static struct vb2_v4l2_buffer *get_free_buffer(struct mtk_vcodec_ctx *ctx)
 	return &dstbuf->vb;
 err_in_rdyq:
 	for (i = 0; i < free_frame_buffer->num_planes; i++) {
-		get_file(free_frame_buffer->fb_base[i].dmabuf->file);
+		if (free_frame_buffer->fb_base[i].dmabuf)
+			get_file(free_frame_buffer->fb_base[i].dmabuf->file);
 		mtk_v4l2_debug(4, "[Ref cnt] id=%d Ref get dma %p",
 			free_frame_buffer->index, free_frame_buffer->fb_base[i].dmabuf);
 	}
@@ -924,7 +939,7 @@ static void mtk_vdec_worker(struct work_struct *work)
 			pfb->fb_base[i].length = dst_buf->planes[i].length;
 			pfb->fb_base[i].dmabuf = dst_buf->planes[i].dbuf;
 
-			if (dst_buf_info->used == false) {
+			if (dst_buf_info->used == false && dst_buf->planes[i].dbuf) {
 				get_file(dst_buf->planes[i].dbuf->file);
 				mtk_v4l2_debug(4, "[Ref cnt] id=%d Ref get dma %p", dst_buf->index,
 					dst_buf->planes[i].dbuf);
@@ -1775,6 +1790,12 @@ static int vidioc_vdec_g_selection(struct file *file, void *priv,
 	switch (s->target) {
 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
 	case V4L2_SEL_TGT_CROP_DEFAULT:
+		/*
+		 * jelly: the daemon reports pic_w/pic_h already aligned (1088 for 1080p); the
+		 * visible size only comes with its crop info. gstreamer asks for COMPOSE_DEFAULT.
+		 */
+		if (!vdec_if_get_param(ctx, GET_PARAM_CROP_INFO, &(s->r)))
+			break;
 		s->r.left = 0;
 		s->r.top = 0;
 		s->r.width = ctx->picinfo.pic_w;
@@ -1807,9 +1828,7 @@ static int vidioc_vdec_g_selection(struct file *file, void *priv,
 		s->r.top = 0;
 		s->r.width = q_data->visible_width;
 		s->r.height = q_data->visible_height;
-		return 0;
 	}
-
 	return 0;
 }
 
@@ -1971,8 +1990,14 @@ static int vidioc_enum_fmt(struct mtk_vcodec_ctx *ctx, struct v4l2_fmtdesc *f,
 	f->flags = 0;
 	memset(f->reserved, 0, sizeof(f->reserved));
 
-	if (mtk_vdec_formats[i].type != MTK_FMT_DEC)
-		f->flags |= V4L2_FMT_FLAG_COMPRESSED;
+	/*
+	 * jelly: the decoder raises V4L2_EVENT_SOURCE_CHANGE once it has parsed the stream
+	 * headers. say so: without DYN_RESOLUTION gstreamer sets up the capture queue from caps,
+	 * then reads that first event as a mid-stream change and treats the end-of-stream last
+	 * buffer as the end of that drain, so it never finishes.
+	 */
+	if (mtk_vdec_formats[i].type == MTK_FMT_DEC)	/* vendor naming: the bitstream side */
+		f->flags |= V4L2_FMT_FLAG_COMPRESSED | V4L2_FMT_FLAG_DYN_RESOLUTION;
 
 	v4l_fill_mtk_fmtdesc(f);
 
@@ -2034,7 +2059,7 @@ static int vidioc_vdec_g_fmt(struct file *file, void *priv,
 		}
 		q_data->coded_width = ctx->picinfo.buf_w;
 		q_data->coded_height = ctx->picinfo.buf_h;
-		fourcc = ctx->picinfo.fourcc;
+		fourcc = jelly_cap_fourcc(ctx->picinfo.fourcc);
 		q_data->fmt = mtk_find_fmt_by_pixel(fourcc);
 
 		/*
@@ -2364,6 +2389,14 @@ static void vb2ops_vdec_buf_queue(struct vb2_buffer *vb)
 			return;
 		}
 		ctx->state = MTK_STATE_INIT;
+		/*
+		 * jelly: the daemon picks the capture format from the plane count it was given,
+		 * which only s_fmt(capture) sends. gstreamer does no s_fmt before the header, so
+		 * the daemon saw 0 and chose single-plane M21S, which no linux userspace knows.
+		 * send the current capture format's count (MM21: 2) right away.
+		 */
+		vdec_if_set_param(ctx, SET_PARAM_FB_NUM_PLANES,
+			(void *)&ctx->q_data[MTK_Q_DATA_DST].fmt->num_planes);
 	}
 
 	/*
@@ -2556,7 +2589,7 @@ static void vb2ops_vdec_buf_queue(struct vb2_buffer *vb)
 	}
 
 	dst_q_data = &ctx->q_data[MTK_Q_DATA_DST];
-	fourcc = ctx->last_decoded_picinfo.fourcc;
+	fourcc = jelly_cap_fourcc(ctx->last_decoded_picinfo.fourcc);
 	dst_q_data->fmt = mtk_find_fmt_by_pixel(fourcc);
 
 	for (i = 0; i < dst_q_data->fmt->num_planes; i++) {
@@ -2707,7 +2740,8 @@ static void vb2ops_vdec_buf_cleanup(struct vb2_buffer *vb)
 		mutex_lock(&ctx->buf_lock);
 		if (buf->used == true) {
 			for (i = 0; i < buf->frame_buffer.num_planes; i++) {
-				fput(buf->frame_buffer.fb_base[i].dmabuf->file);
+				if (buf->frame_buffer.fb_base[i].dmabuf)
+					fput(buf->frame_buffer.fb_base[i].dmabuf->file);
 				mtk_v4l2_debug(4, "[Ref cnt] id=%d Ref put dma %p",
 					buf->frame_buffer.index, buf->frame_buffer.fb_base[i].dmabuf);
 			}

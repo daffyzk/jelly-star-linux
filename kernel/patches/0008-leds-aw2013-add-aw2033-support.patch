@@ -1,0 +1,148 @@
+Subject: leds: aw2013: add aw2033 support
+
+The AW2033 (chip id 0x09) on the Unihertz Jelly Star shares the AW2013
+register layout, but has a 4-bit channel current field in LCFG and a second
+global control register at 0x04. GCR and GCR2 mirror what the bootloader
+sets, since there is no public datasheet.
+---
+--- a/drivers/leds/leds-aw2013.c	2026-12-20 14:41:58.662804131 -0300
++++ b/drivers/leds/leds-aw2013.c	2026-12-20 14:42:57.971931397 -0300
+@@ -7,6 +7,7 @@
+ #include <linux/regulator/consumer.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ 
+ #define AW2013_MAX_LEDS 3
+@@ -15,11 +16,25 @@
+ #define AW2013_RSTR 0x00
+ #define AW2013_RSTR_RESET 0x55
+ #define AW2013_RSTR_CHIP_ID 0x33
++#define AW2033_RSTR_CHIP_ID 0x09
+ 
+ /* Global control register */
+ #define AW2013_GCR 0x01
+ #define AW2013_GCR_ENABLE BIT(0)
+ 
++/*
++ * aw2033: bit 1 of gcr is undocumented but always set by the bootloader,
++ * and register 0x04 is a second global control register the bootloader
++ * sets to 1; mirror both. the channel current is a 4-bit field (0-15)
++ * in lcfg instead of the 2-bit imax of the aw2013.
++ */
++#define AW2033_GCR_VALUE 0x03
++#define AW2033_GCR2 0x04
++#define AW2033_GCR2_VALUE 0x01
++#define AW2033_LCFG_CURRENT_MASK GENMASK(3, 0)
++/* approximate: no public datasheet, scale not measured */
++#define AW2033_CURRENT_STEP_UA 425
++
+ /* LED channel enable register */
+ #define AW2013_LCTR 0x30
+ #define AW2013_LCTR_LE(x) BIT((x))
+@@ -53,6 +68,26 @@
+ 
+ struct aw2013;
+ 
++struct aw2013_chip_info {
++	unsigned int chip_id;
++	unsigned int gcr;
++	unsigned int lcfg_current_mask;
++	bool has_gcr2;
++};
++
++static const struct aw2013_chip_info aw2013_info = {
++	.chip_id = AW2013_RSTR_CHIP_ID,
++	.gcr = AW2013_GCR_ENABLE,
++	.lcfg_current_mask = AW2013_LCFG_IMAX_MASK,
++};
++
++static const struct aw2013_chip_info aw2033_info = {
++	.chip_id = AW2033_RSTR_CHIP_ID,
++	.gcr = AW2033_GCR_VALUE,
++	.lcfg_current_mask = AW2033_LCFG_CURRENT_MASK,
++	.has_gcr2 = true,
++};
++
+ struct aw2013_led {
+ 	struct aw2013 *chip;
+ 	struct led_classdev cdev;
+@@ -65,6 +100,7 @@
+ 	struct regulator_bulk_data regulators[2];
+ 	struct i2c_client *client;
+ 	struct aw2013_led leds[AW2013_MAX_LEDS];
++	const struct aw2013_chip_info *info;
+ 	struct regmap *regmap;
+ 	int num_leds;
+ 	bool enabled;
+@@ -74,17 +110,24 @@
+ {
+ 	int i, ret;
+ 
+-	ret = regmap_write(chip->regmap, AW2013_GCR, AW2013_GCR_ENABLE);
++	ret = regmap_write(chip->regmap, AW2013_GCR, chip->info->gcr);
+ 	if (ret) {
+ 		dev_err(&chip->client->dev, "Failed to enable the chip: %d\n",
+ 			ret);
+ 		return ret;
+ 	}
+ 
++	if (chip->info->has_gcr2) {
++		ret = regmap_write(chip->regmap, AW2033_GCR2,
++				   AW2033_GCR2_VALUE);
++		if (ret)
++			return ret;
++	}
++
+ 	for (i = 0; i < chip->num_leds; i++) {
+ 		ret = regmap_update_bits(chip->regmap,
+ 					 AW2013_LCFG(chip->leds[i].num),
+-					 AW2013_LCFG_IMAX_MASK,
++					 chip->info->lcfg_current_mask,
+ 					 chip->leds[i].imax);
+ 		if (ret) {
+ 			dev_err(&chip->client->dev,
+@@ -292,7 +335,12 @@
+ 		init_data.fwnode = of_fwnode_handle(child);
+ 
+ 		if (!of_property_read_u32(child, "led-max-microamp", &imax)) {
+-			led->imax = min_t(u32, imax / 5000, 3);
++			if (chip->info->has_gcr2)
++				led->imax = clamp_t(u32,
++						    imax / AW2033_CURRENT_STEP_UA,
++						    1, 15);
++			else
++				led->imax = min_t(u32, imax / 5000, 3);
+ 		} else {
+ 			led->imax = 1; // 5mA
+ 			dev_info(&chip->client->dev,
+@@ -346,6 +394,9 @@
+ 	mutex_lock(&chip->mutex);
+ 
+ 	chip->client = client;
++	chip->info = device_get_match_data(&client->dev);
++	if (!chip->info)
++		chip->info = &aw2013_info;
+ 	i2c_set_clientdata(client, chip);
+ 
+ 	chip->regmap = devm_regmap_init_i2c(client, &aw2013_regmap_config);
+@@ -383,7 +434,7 @@
+ 		goto error_reg;
+ 	}
+ 
+-	if (chipid != AW2013_RSTR_CHIP_ID) {
++	if (chipid != chip->info->chip_id) {
+ 		dev_err(&client->dev, "Chip reported wrong ID: %x\n",
+ 			chipid);
+ 		ret = -ENODEV;
+@@ -420,7 +471,8 @@
+ }
+ 
+ static const struct of_device_id aw2013_match_table[] = {
+-	{ .compatible = "awinic,aw2013", },
++	{ .compatible = "awinic,aw2013", .data = &aw2013_info },
++	{ .compatible = "awinic,aw2033", .data = &aw2033_info },
+ 	{ /* sentinel */ },
+ };
+ 

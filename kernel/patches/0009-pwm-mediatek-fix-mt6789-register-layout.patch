@@ -1,0 +1,39 @@
+Subject: pwm: mediatek: fix the mt6789 register layout
+
+The Zinwa SoC patches match mt6789 to the mt8183 layout (channels from 0x10).
+On the Jelly Star those registers ignore writes; the channels sit at 0x80,
+0x40 apart, with the 26 MHz clock select at 0x74 (found by write probing).
+Needed for the IR blaster on PWM channel 0.
+---
+--- a/drivers/pwm/pwm-mediatek.c	2026-12-20 22:43:28.137903993 -0300
++++ b/drivers/pwm/pwm-mediatek.c	2026-12-20 22:43:28.162904161 -0300
+@@ -604,6 +604,20 @@
+ 	.chanreg_width = 0x40,
+ };
+ 
++/*
++ * mt6789: channel registers start at 0x80 (0x40 apart), and the 26 MHz
++ * select is at 0x74. found by write probing on a jelly star: with the
++ * mt8183 layout (0x10) the channel registers ignore writes.
++ */
++static const struct pwm_mediatek_of_data mt6789_pwm_data = {
++	.num_pwms = 4,
++	.clksel_fixup = false,
++	.pwm45_fixup = false,
++	.pwm_ck_26m_sel_reg = PWM_CK_26M_SEL_V3,
++	.chanreg_base = 0x80,
++	.chanreg_width = 0x40,
++};
++
+ static const struct pwm_mediatek_of_data mt6991_pwm_data = {
+ 	.num_pwms = 4,
+ 	.clksel_fixup = false,
+@@ -615,7 +629,7 @@
+ 
+ static const struct of_device_id pwm_mediatek_of_match[] = {
+ 	{ .compatible = "mediatek,mt2712-pwm", .data = &mt2712_pwm_data },
+-	{ .compatible = "mediatek,mt6789-pwm", .data = &mt8183_pwm_data },
++	{ .compatible = "mediatek,mt6789-pwm", .data = &mt6789_pwm_data },
+ 	{ .compatible = "mediatek,mt6795-pwm", .data = &mt6795_pwm_data },
+ 	{ .compatible = "mediatek,mt6991-pwm", .data = &mt6991_pwm_data },
+ 	{ .compatible = "mediatek,mt7622-pwm", .data = &mt7622_pwm_data },

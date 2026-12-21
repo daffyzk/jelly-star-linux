@@ -66,7 +66,7 @@ unset pass
 
 say "user alarm: groups, sudo, password lock"
 id -u alarm >/dev/null 2>&1 || useradd -m -s /bin/bash alarm
-for g in wheel video input seat audio render; do
+for g in wheel video input seat audio render feedbackd; do
 	getent group "$g" >/dev/null && usermod -aG "$g" alarm
 done
 printf '%%wheel ALL=(ALL:ALL) ALL\n' > /etc/sudoers.d/10-wheel
@@ -123,6 +123,13 @@ echo "    session: $session"
 say "omarchy patches for touch devices (omamobile-omarchy)"
 omamobile-omarchy-patches apply --quiet || { omamobile-omarchy-patches status; exit 1; }
 omamobile-omarchy-patches status | sed -n 's/^applied: /    applied: /p' | cut -c1-200
+
+say "jelly star fixes for the omamobile shell (re-applied after upgrades by a pacman hook)"
+/usr/lib/jelly/jelly-omamobile-patches
+
+say "touchscreen: switch off the capacitive buttons under the screen (udev hwdb)"
+systemd-hwdb update
+udevadm trigger -s input -c change
 
 say "omarchy's system setup, minus the steps that don't fit this phone"
 OMARCHY_PATH=/usr/share/omarchy

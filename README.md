@@ -32,10 +32,15 @@ Checked on the first phone, December 2026.
 | Suspend | Partly | s2idle with power key, RTC and Wi-Fi wake; the USB link needs a replug after resume |
 | CPU idle, clock scaling | Works | Including cluster-off states |
 | Double-tap to wake | Works | While not suspended |
-| Hardware video decoding | In progress | [docs/video-decoder.md](docs/video-decoder.md) |
+| Flashlight | Works | Dual-tone LM3643, Omamobile's torch tile, double tap on the red key |
+| Red key | Works | Single/double/hold actions from a config file, see [docs/red-key.md](docs/red-key.md) |
+| Notification LED | Works | Front RGB AW2033, red/green/blue:status for feedbackd; blue is dim |
+| Rear light strips | No | Lights up by hand, control not understood yet (docs/bringup-log.md) |
+| Hardware video decoding | Works | H.264 up to 1080p through GStreamer, see [docs/video-decoder.md](docs/video-decoder.md) |
 | Fingerprint (Sunwave SW8233) | No | Research only: the sensor is reachable through the TEE, no matching yet |
 | Mobile data, calls, SMS | Not attempted | The Zinwa port has LTE data on the same SoC |
-| Cameras, GPS, NFC, IR, sensors | No | Sensors sit behind the SCP co-processor |
+| IR blaster | Partly | `/dev/lirc0` (pwm-ir-tx); signal verified, no device has answered yet |
+| Cameras, GPS, NFC, sensors | No | Sensors sit behind the SCP co-processor |
 
 ## Layout
 

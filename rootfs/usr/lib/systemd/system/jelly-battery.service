@@ -1,0 +1,13 @@
+[Unit]
+Description=Jelly Star: restore and save the learned battery capacity
+ConditionPathExists=/sys/class/power_supply/battery/charge_full
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/jelly/jelly-battery-capacity restore
+ExecStop=/usr/lib/jelly/jelly-battery-capacity save
+
+[Install]
+WantedBy=multi-user.target
