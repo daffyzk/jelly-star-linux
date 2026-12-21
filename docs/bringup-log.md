@@ -1004,3 +1004,19 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
   shaders via dma-buf (R16 textures on Panfrost); the shutter is zero lag
   at full resolution. Panfrost only imports 64-byte aligned pitches, so
   jelly-cam now aligns bytesperline to 64 (front: 6592).
+
+## Earpiece (2026-12-21)
+
+- Route `Q25 Output Route` = Receiver drives the MT6366 handset driver (HSP/HSN) from DAC L,
+  the same path stock uses (`audio_device.xml` receiver_output: `RCV Mux` = Voice Playback)
+  and the same power-up as mainline `mt6358.c` `mt_rcv_event()`.
+- Verified during direct ALSA playback (`aplay -D hw:0,0`, route checked mid-stream):
+  `AUDDEC_ANA_CON6` (0x2414) = 0x009b (HS driver on, mux DAC L), `AUDDEC_ANA_CON0` (0x2408) =
+  0x3009 (DAC L on), handset gain +8 dB (0x248e = 0), downlink SRC on, left channel not muted
+  (`AFE_SGEN_CFG0` 0x0040).
+- Nothing audible at the earpiece slot in two tests (3 s and 5 s tones). Everything checkable
+  in software matches stock, so the earpiece is most likely not connected on this phone (it
+  has a replacement screen; the earpiece may sit on that assembly). Test again on stock
+  Android or another unit before more work.
+- Using the earpiece as a second speaker (DAC L to HS, DAC R to the speaker amp, as stock's
+  `dual_speaker_output`) is possible in software once an earpiece is known to work.

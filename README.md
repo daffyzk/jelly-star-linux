@@ -25,7 +25,7 @@ Checked on the first phone, December 2026.
 | Wi-Fi | Works | MediaTek CONNSYS driver from the Zinwa port, your phone's own calibration |
 | Bluetooth | Works | Pairing and A2DP audio checked |
 | Speaker, microphone | Works | FourSemi FS1603 amp driven by our own driver; amp DSP tuning not loaded yet |
-| Earpiece | Not tested | |
+| Earpiece | Unknown | Driver path matches stock and powers up; silent on this phone (hardware suspected) |
 | Charging | Works | RT9471, held at 4.20 V on purpose |
 | Battery level | Works | OZ8806 gauge, read-only driver |
 | USB | Device mode | USB network + SSH to the PC. No host mode / OTG yet |
