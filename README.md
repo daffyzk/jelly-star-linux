@@ -43,7 +43,7 @@ Checked on the first phone, December 2026.
 | Front camera | Works | IMX219 through our camsv raw capture driver (`kernel/modules/jelly-cam`) and libcamera's software ISP; 30 fps preview, 8 MP stills in omacam |
 | Main camera | No | Samsung S5KGM2 answers on its bus; no sensor driver yet |
 | Accelerometer, gyroscope, auto-rotate | Works | SH3001 on spi2, our IIO driver, iio-sensor-proxy; see docs/sensors.md |
-| Compass | No | ST480MS answers on the SCP's I2C pins; no driver yet |
+| Compass | Partly | ST480MS on i2c1, our IIO driver reads raw values; calibration and heading not done (docs/sensors.md) |
 | GPS, NFC, light and proximity | No | |
 
 ## Layout

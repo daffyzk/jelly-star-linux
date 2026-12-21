@@ -66,7 +66,7 @@ cp -a "$out/modroot/lib/modules" "$ov/lib/"
 rel=$(ls "$ov/lib/modules")
 rm -f "$ov/lib/modules/$rel/build" "$ov/lib/modules/$rel/source"
 mkdir -p "$ov/lib/modules/$rel/extra"
-cp "$out/jelly-modules/snd-soc-jelly-audio.ko" "$out/jelly-modules/jelly_lpm.ko" "$out/jelly-modules/jelly_flash.ko" "$out/jelly-modules/jelly-cam.ko" "$out/jelly-modules/sh3001.ko" "$ov/lib/modules/$rel/extra/"
+cp "$out/jelly-modules/snd-soc-jelly-audio.ko" "$out/jelly-modules/jelly_lpm.ko" "$out/jelly-modules/jelly_flash.ko" "$out/jelly-modules/jelly-cam.ko" "$out/jelly-modules/sh3001.ko" "$out/jelly-modules/st480ms.ko" "$ov/lib/modules/$rel/extra/"
 cp "$out/jelly-modules/jelly-vcu.ko" "$out/jelly-modules/jelly-vcodec-dec.ko" "$ov/usr/lib/jelly/"
 cp "$top/tools/vcodec/logdw.py" "$ov/usr/lib/jelly/"
 cp "$out/jelly-modules/connsys/"*.ko "$ov/usr/lib/jelly/connsys/"

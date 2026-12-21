@@ -1,0 +1,3 @@
+# jelly star: let the input group use the ir blaster (the sensor test app
+# runs as the user)
+SUBSYSTEM=="lirc", KERNEL=="lirc0", GROUP="input", MODE="0660"

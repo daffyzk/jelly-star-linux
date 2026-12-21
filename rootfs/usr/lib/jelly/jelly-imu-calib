@@ -1,11 +1,18 @@
 #!/bin/sh
-# apply the sh3001 accelerometer's zero offsets (raw counts, "x y z") from
-# /var/lib/jelly/imu-accel-bias. the file is per phone and stays on it.
-# run by udev (71-jelly-imu.rules) with the iio device's sysfs path.
+# apply saved sensor offsets (raw counts, "x y z") to an iio device's
+# in_<kind>_{x,y,z}_calibbias. the files are per phone and stay on it:
+#   accel: /var/lib/jelly/imu-accel-bias (sh3001)
+#   magn:  /var/lib/jelly/compass-bias   (st480ms)
+# run by udev (71-jelly-imu.rules) as: jelly-imu-calib <sysfs path> [accel|magn]
 dev=$1
-f=/var/lib/jelly/imu-accel-bias
+kind=${2:-accel}
+case $kind in
+	accel) f=/var/lib/jelly/imu-accel-bias ;;
+	magn) f=/var/lib/jelly/compass-bias ;;
+	*) exit 1 ;;
+esac
 [ -d "$dev" ] && [ -r "$f" ] || exit 0
 read -r x y z < "$f" || exit 0
-echo "$x" > "$dev/in_accel_x_calibbias"
-echo "$y" > "$dev/in_accel_y_calibbias"
-echo "$z" > "$dev/in_accel_z_calibbias"
+echo "$x" > "$dev/in_${kind}_x_calibbias"
+echo "$y" > "$dev/in_${kind}_y_calibbias"
+echo "$z" > "$dev/in_${kind}_z_calibbias"

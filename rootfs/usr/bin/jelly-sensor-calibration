@@ -1,16 +1,30 @@
 #!/usr/bin/python3
 # SPDX-License-Identifier: GPL-2.0
-"""Sensor calibration for the jelly star: the accelerometer's zero offsets.
+"""Sensor calibration for the jelly star.
 
-A small GTK app. It walks through six positions, each axis once pointing up
-and once down. For each: tap Measure, hold still; after a second it beeps
-once a second while it measures, then a higher beep when the position is
-done (a low double beep means the phone moved: try again). Each axis's
-offset is the mean of its up and down readings. Saving writes
-/var/lib/jelly/imu-accel-bias, which /usr/lib/jelly/jelly-imu-calib loads
-at boot, and applies the offsets at once. Auto-rotate is held while it runs.
+A small GTK app with two calibrations, picked from its start screen:
 
-The terminal version is jelly-imu-calibrate; docs/sensors.md explains both.
+Motion sensor (sh3001 accelerometer, used by auto-rotate): six positions,
+each axis once pointing up and once down. For each: tap Measure, hold still;
+after a second it beeps once a second while it measures, with a green frame
+round the screen, then a higher beep when the position is done (a low double
+beep means the phone moved: try again). Each axis's offset is the mean of its
+up and down readings. Saved to /var/lib/jelly/imu-accel-bias.
+
+Compass (st480ms magnetometer): the phone's own magnets add a fixed offset
+(hard iron). Tap Start and wave the phone in a figure of eight, turning it
+every way, while it beeps. It measures for at least ten seconds and passes
+once every axis has swung through 80% of what the local field allows; the
+offsets are the centre of a sphere fitted to all the samples. Saved to
+/var/lib/jelly/compass-bias.
+
+Saving applies the offsets at once; /usr/lib/jelly/jelly-imu-calib loads
+them at boot. Auto-rotate is held while a calibration runs. Leaving without
+saving keeps the old offsets. docs/sensors.md explains both.
+
+A "Sensor test" section checks the results: the ir blaster (a burst to watch
+through another phone's camera), rotation (what iio-sensor-proxy reports, in
+all four corners), and the compass (a needle, tilt compensated).
 """
 import glob
 import math
@@ -25,22 +39,26 @@ import gi
 
 gi.require_version('Gtk', '4.0')
 gi.require_version('Adw', '1')
-from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
 
 APP_ID = 'org.jellystar.SensorCalibration'
-BIAS_FILE = '/var/lib/jelly/imu-accel-bias'
-ONE_G = 16384           # raw counts per g at the driver's +-2 g range
 AXES = 'xyz'
-WAIT_MS = 1000          # after tapping Measure, before the first beep
-MEASURE_S = 3           # seconds of samples, one beep each
+WAIT_MS = 1000          # after tapping Measure or Start, before the first beep
 SAMPLE_MS = 50
-STILL_SD = 0.05 * ONE_G  # spread allowed per axis (hand-held is fine)
-NEW_POS = 1.0 * ONE_G    # faces are at least 1.4 g apart
 # a green frame round the screen while it measures
 CSS = b'''
 .measuring-frame { border: 16px solid #2ec27e; }
+progressbar.passed > trough > progress { background-color: #2ec27e; }
+progressbar.full > trough > progress { background-color: #ffffff; }
 '''
 
+# motion sensor
+ACCEL_FILE = '/var/lib/jelly/imu-accel-bias'
+ONE_G = 16384            # raw counts per g at the driver's +-2 g range
+ACCEL_MEASURE_S = 3      # seconds of samples, one beep each
+STILL_SD = 0.05 * ONE_G  # spread allowed per axis (hand-held is fine)
+NEW_POS = 1.0 * ONE_G    # faces are at least 1.4 g apart
 # (raw axis, sign of gravity on it, what to do); raw driver axes, checked on
 # the phone (the board's mount matrix only matters to iio-sensor-proxy)
 STEPS = [
@@ -52,12 +70,79 @@ STEPS = [
     ('z', -1, 'Lay it flat, screen down', 'On a table, screen facing down.'),
 ]
 
+# compass
+COMPASS_FILE = '/var/lib/jelly/compass-bias'
+UT_PER_COUNT = 0.15
+# an axis turned from along the field to against it swings 2 x the field
+# (earth's is 25-65 ut). the field is estimated from the best-covered axis,
+# never taken below 20 ut, and each axis has to reach PASS of that swing
+COMPASS_MIN_FIELD = 20 / UT_PER_COUNT
+COMPASS_PASS = 0.8
+COMPASS_MIN_S = 10
+COMPASS_MAX_S = 45
 
-def find_device():
-    for name in glob.glob('/sys/bus/iio/devices/iio:device*/name'):
-        with open(name) as f:
-            if f.read().strip() == 'sh3001':
-                return os.path.dirname(name)
+
+def solve4(a, b):
+    """Solve a 4x4 linear system by gaussian elimination; None if singular."""
+    m = [row[:] + [v] for row, v in zip(a, b)]
+    for c in range(4):
+        p = max(range(c, 4), key=lambda r: abs(m[r][c]))
+        if abs(m[p][c]) < 1e-9:
+            return None
+        m[c], m[p] = m[p], m[c]
+        for r in range(4):
+            if r != c:
+                f = m[r][c] / m[c][c]
+                m[r] = [x - f * y for x, y in zip(m[r], m[c])]
+    return [m[r][4] / m[r][r] for r in range(4)]
+
+
+def sphere_fit(pts):
+    """Least-squares sphere through pts: (centre, radius) or None.
+
+    x^2+y^2+z^2 = 2cx x + 2cy y + 2cz z + k, k = r^2 - |c|^2, solved through
+    the normal equations (counts are scaled down to keep them well conditioned).
+    """
+    s = 1 / 256
+    ata = [[0.0] * 4 for _ in range(4)]
+    atb = [0.0] * 4
+    for x, y, z in pts:
+        x, y, z = x * s, y * s, z * s
+        row = (2 * x, 2 * y, 2 * z, 1.0)
+        rhs = x * x + y * y + z * z
+        for i in range(4):
+            atb[i] += row[i] * rhs
+            for j in range(4):
+                ata[i][j] += row[i] * row[j]
+    sol = solve4(ata, atb)
+    if sol is None:
+        return None
+    c = sol[:3]
+    r2 = sol[3] + sum(v * v for v in c)
+    if r2 <= 0:
+        return None
+    return [v / s for v in c], math.sqrt(r2) / s
+
+
+# compass axes in the accelerometer's frame (both raw driver axes; the
+# accelerometer's raw axes are android's: x right, y up, z out of the
+# screen). measured on the phone.
+MAGN_TO_ACCEL = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+IR_DEVICE = '/dev/lirc0'
+ORIENTATIONS = {
+    'normal': 'Portrait',
+    'bottom-up': 'Portrait, upside down',
+    'left-up': 'Landscape, left edge up',
+    'right-up': 'Landscape, right edge up',
+    'undefined': 'Flat or unsure',
+}
+
+
+def find_device(name):
+    for f in glob.glob('/sys/bus/iio/devices/iio:device*/name'):
+        with open(f) as fh:
+            if fh.read().strip() == name:
+                return os.path.dirname(f)
     return None
 
 
@@ -96,7 +181,7 @@ class Sounds:
         for name, tones in {
             'tick': [(880, 120)],
             'done': [(1760, 350)],
-            'error': [(330, 150), (0, 80), (330, 150)],
+            'error': [(196, 200), (0, 80), (165, 300)],
             'finished': [(1320, 150), (0, 60), (1760, 300)],
         }.items():
             path = os.path.join(d, f'jelly-calibration-{name}.wav')
@@ -131,67 +216,128 @@ class RotationHold:
         self.ours = False
 
 
-class Window(Adw.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title='Sensor calibration')
-        self.set_default_size(400, 700)
-        self.dev = find_device()
-        self.sounds = Sounds()
-        self.rotation = RotationHold()
-        self.old_bias = None
-        self.step = 0
-        self.got = []          # mean raw vector per finished step
-        self.samples = []
-        self.ticks = 0
-        self.saved = False
+class Flow(Adw.NavigationPage):
+    """One calibration: a status page with a main button and a second one.
 
+    Subclasses fill in the steps; this keeps the old offsets and puts them
+    back if the page is left without saving.
+    """
+
+    kind = None      # 'accel' or 'magn'
+    device = None    # iio device name
+    bias_file = None
+
+    def __init__(self, win, title):
+        super().__init__(title=title)
+        self.win = win
+        self.dev = find_device(self.device)
+        self.old_bias = None
+        self.saved = False
+        self.running = False     # timers check this and stop when it drops
         view = Adw.ToolbarView()
         view.add_top_bar(Adw.HeaderBar())
         self.page = Adw.StatusPage()
-        self.page.set_icon_name('find-location-symbolic')
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                       halign=Gtk.Align.CENTER)
+        self.extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.progress = Gtk.Label()
         self.progress.add_css_class('dim-label')
         self.button = Gtk.Button()
         self.button.add_css_class('pill')
         self.button.add_css_class('suggested-action')
-        self.button.connect('clicked', self.on_button)
+        self.button.connect('clicked', lambda *_: self.on_button())
         self.second = Gtk.Button(label='Start over')
         self.second.add_css_class('pill')
         self.second.connect('clicked', lambda *_: self.restart())
         self.second.set_visible(False)
-        box.append(self.progress)
-        box.append(self.button)
-        box.append(self.second)
+        for w in (self.extra, self.progress, self.button, self.second):
+            box.append(w)
         self.page.set_child(box)
         view.set_content(self.page)
-        overlay = Gtk.Overlay(child=view)
-        self.frame = Gtk.Box(hexpand=True, vexpand=True, can_target=False)
-        self.frame.add_css_class('measuring-frame')
-        self.frame.set_visible(False)
-        overlay.add_overlay(self.frame)
-        self.set_content(overlay)
-        self.connect('close-request', self.on_close)
-        self.intro()
+        self.set_child(view)
+        self.connect('hidden', lambda *_: self.leave())
+        if not self.dev:
+            self.page.set_icon_name('dialog-warning-symbolic')
+            self.page.set_title('Sensor not found')
+            self.page.set_description(f'The {self.device} driver is not loaded.')
+            self.button.set_visible(False)
+        else:
+            self.intro()
 
-    # screens
+    def sounds(self, name):
+        self.win.sounds.play(name)
+
+    def frame(self, on):
+        self.win.frame.set_visible(on)
+
+    def take_over(self):
+        """Keep the old offsets and zero them, so we see raw values."""
+        try:
+            self.old_bias = [rd(self.dev, f'in_{self.kind}_{a}_calibbias') for a in AXES]
+            for a in AXES:
+                wr(self.dev, f'in_{self.kind}_{a}_calibbias', 0)
+        except OSError as e:
+            self.page.set_title('No access to the sensor')
+            self.page.set_description(f'{e}\n\nIs the user in the input group?')
+            self.button.set_visible(False)
+            return False
+        self.win.rotation.hold()
+        return True
+
+    def read(self):
+        return [rd(self.dev, f'in_{self.kind}_{a}_raw') for a in AXES]
+
+    def save(self, bias):
+        try:
+            with open(self.bias_file, 'w') as f:
+                f.write(' '.join(str(b) for b in bias) + '\n')
+            for a, b in zip(AXES, bias):
+                wr(self.dev, f'in_{self.kind}_{a}_calibbias', b)
+        except OSError as e:
+            self.sounds('error')
+            self.page.set_description(f'Could not save: {e}')
+            return
+        self.saved = True
+        self.mode = 'saved'
+        self.page.set_title('Saved')
+        self.page.set_description(self.saved_text)
+        self.extra.set_visible(False)
+        self.button.set_label('Done')
+        self.button.set_sensitive(True)
+        self.second.set_visible(False)
+
+    def leave(self):
+        self.running = False
+        self.frame(False)
+        self.win.rotation.release()
+        if self.old_bias is not None and not self.saved:
+            try:
+                for a, b in zip(AXES, self.old_bias):
+                    wr(self.dev, f'in_{self.kind}_{a}_calibbias', b)
+            except OSError:
+                pass
+        self.old_bias = None
+
+
+class AccelFlow(Flow):
+    kind = 'accel'
+    device = 'sh3001'
+    bias_file = ACCEL_FILE
+    saved_text = 'Auto-rotate now uses the new offsets.'
+
+    def __init__(self, win):
+        super().__init__(win, 'Motion sensor')
 
     def intro(self):
-        if not self.dev:
-            self.page.set_title('No motion sensor')
-            self.page.set_description('The sh3001 driver is not loaded.')
-            self.button.set_visible(False)
-            return
+        self.mode = 'intro'
+        self.page.set_icon_name('screen-rotate-symbolic')
         self.page.set_title('Calibrate the motion sensor')
         self.page.set_description(
-            'Six positions, about four seconds each. For each one, tap Measure '
-            'and hold the phone still (resting it against something is easiest). '
-            'It beeps while it measures and gives a higher beep when done.')
-        self.progress.set_label('')
-        self.mode = 'intro'
+            'Used by auto-rotate. Six positions, about four seconds each. For each '
+            'one, tap Measure and hold the phone still (resting it against something '
+            'is easiest). It beeps while it measures and gives a higher beep when done.')
+        self.extra.set_visible(False)
         self.button.set_label('Begin')
-        self.button.set_sensitive(True)
 
     def show_step(self, note=None):
         axis, sign, title, desc = STEPS[self.step]
@@ -202,25 +348,93 @@ class Window(Adw.ApplicationWindow):
         self.button.set_label('Measure')
         self.button.set_sensitive(True)
 
+    def on_button(self):
+        if self.mode == 'intro':
+            if self.take_over():
+                self.step = 0
+                self.got = []
+                self.show_step()
+        elif self.mode == 'step':
+            self.button.set_sensitive(False)
+            self.button.set_label('Hold still…')
+            self.running = True
+            GLib.timeout_add(WAIT_MS, self.start_measure)
+        elif self.mode == 'result':
+            self.save(self.bias)
+        elif self.mode == 'saved':
+            self.win.nav.pop()
+
+    def restart(self):
+        self.second.set_visible(False)
+        self.button.set_visible(True)
+        if self.old_bias is None and not self.take_over():
+            return
+        self.saved = False
+        self.step = 0
+        self.got = []
+        self.show_step()
+
+    def start_measure(self):
+        if not self.running:
+            return False
+        self.samples = []
+        self.frame(True)
+        self.sounds('tick')
+        GLib.timeout_add(SAMPLE_MS, self.sample)
+        return False
+
+    def sample(self):
+        if not self.running:
+            return False
+        try:
+            self.samples.append(self.read())
+        except OSError:
+            pass
+        n = len(self.samples)
+        per_s = 1000 // SAMPLE_MS
+        if n < ACCEL_MEASURE_S * per_s:
+            if n % per_s == 0:
+                self.sounds('tick')
+            return True
+        self.running = False
+        self.frame(False)
+        self.finish_measure()
+        return False
+
+    def finish_measure(self):
+        cols = list(zip(*self.samples))
+        mean = [statistics.mean(c) for c in cols]
+        sd = max(statistics.pstdev(c) for c in cols)
+        if sd > STILL_SD:
+            self.sounds('error')
+            self.show_step('The phone moved. Try again.')
+            return
+        if any(math.dist(mean, g) < NEW_POS for g in self.got):
+            self.sounds('error')
+            self.show_step('That looks like a position already measured. Try again.')
+            return
+        self.sounds('done')
+        self.got.append(mean)
+        self.step += 1
+        if self.step < len(STEPS):
+            self.show_step()
+        else:
+            self.win.rotation.release()
+            self.show_result()
+
     def show_result(self):
         self.bias = []
         lines = []
         for i, a in enumerate(AXES):
             up = self.got[[k for k, s in enumerate(STEPS) if s[0] == a and s[1] > 0][0]][i]
             down = self.got[[k for k, s in enumerate(STEPS) if s[0] == a and s[1] < 0][0]][i]
-            gain = (up - down) / 2 / ONE_G
-            if gain < 0.7:
-                self.sounds.play('error')
-                self.page.set_title('That did not work')
-                self.page.set_description(
-                    f'The {a} axis never pointed clearly up and down. Start over and '
-                    'check each position.')
-                self.button.set_visible(False)
-                self.second.set_visible(True)
+            if (up - down) / 2 / ONE_G < 0.7:
+                self.fail(f'The {a} axis never pointed clearly up and down. Start '
+                          'over and check each position.')
                 return
             self.bias.append(round((up + down) / 2))
             lines.append(f'{a}: {self.bias[-1] / ONE_G:+.2f} g')
-        self.sounds.play('finished')
+        self.sounds('finished')
         self.mode = 'result'
         self.page.set_title('Done')
         self.page.set_description('Offsets found:\n' + '\n'.join(lines) +
@@ -230,111 +444,528 @@ class Window(Adw.ApplicationWindow):
         self.button.set_sensitive(True)
         self.second.set_visible(True)
 
-    # actions
+    def fail(self, text):
+        self.sounds('error')
+        self.page.set_title('That did not work')
+        self.page.set_description(text)
+        self.progress.set_label('')
+        self.button.set_visible(False)
+        self.second.set_visible(True)
 
-    def on_button(self, *_):
-        if self.mode == 'intro':
-            self.begin()
-        elif self.mode == 'step':
+
+class CompassFlow(Flow):
+    kind = 'magn'
+    device = 'st480ms'
+    bias_file = COMPASS_FILE
+    saved_text = 'The compass now uses the new offsets.'
+
+    def __init__(self, win):
+        super().__init__(win, 'Compass')
+
+    def intro(self):
+        self.mode = 'intro'
+        self.page.set_icon_name('find-location-symbolic')
+        self.page.set_title('Calibrate the compass')
+        self.page.set_description(
+            'Removes the pull of the phone\'s own magnets. Stay away from metal and '
+            'speakers. Tap Start, then wave the phone in a figure of eight, turning '
+            'it every way, while it beeps. It takes at least ten seconds; the bars fill '
+            'as each direction is covered, turn green at 80% (enough to pass) and white '
+            'at 100%. It '
+            'gives a higher beep when done.')
+        self.bars = []
+        self.pcts = []
+        child = self.extra.get_first_child()
+        while child:
+            self.extra.remove(child)
+            child = self.extra.get_first_child()
+        for a in AXES:
+            row = Gtk.Box(spacing=8)
+            label = Gtk.Label(label=a.upper())
+            label.add_css_class('dim-label')
+            bar = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER)
+            bar.set_size_request(220, -1)
+            pct = Gtk.Label(label='0%', width_chars=4, xalign=1)
+            pct.add_css_class('dim-label')
+            pct.add_css_class('numeric')
+            row.append(label)
+            row.append(bar)
+            row.append(pct)
+            self.extra.append(row)
+            self.bars.append(bar)
+            self.pcts.append(pct)
+        self.extra.set_visible(False)
+        self.progress.set_label('')
+        self.button.set_label('Start')
+        self.button.set_sensitive(True)
+
+    def on_button(self):
+        if self.mode in ('intro', 'again'):
+            if self.old_bias is None and not self.take_over():
+                return
+            self.saved = False
+            self.mode = 'waiting'
+            self.lo = [math.inf] * 3
+            self.hi = [-math.inf] * 3
+            self.pts = []
+            for bar, pct in zip(self.bars, self.pcts):
+                bar.set_fraction(0)
+                bar.remove_css_class('passed')
+                bar.remove_css_class('full')
+                pct.set_label('0%')
+            self.extra.set_visible(True)
+            self.page.set_title('Get ready')
+            self.page.set_description('Wave the phone in a figure of eight, turning it '
+                                      'every way, until the bars are full.')
             self.button.set_sensitive(False)
-            self.button.set_label('Hold still…')
+            self.button.set_label('Measuring…')
+            self.running = True
             GLib.timeout_add(WAIT_MS, self.start_measure)
         elif self.mode == 'result':
-            self.save()
+            self.save(self.bias)
         elif self.mode == 'saved':
-            self.close()
-
-    def begin(self):
-        try:
-            self.old_bias = [rd(self.dev, f'in_accel_{a}_calibbias') for a in AXES]
-            for a in AXES:
-                wr(self.dev, f'in_accel_{a}_calibbias', 0)
-        except OSError as e:
-            self.page.set_title('No access to the sensor')
-            self.page.set_description(f'{e}\n\nIs the user in the input group?')
-            self.button.set_visible(False)
-            return
-        self.rotation.hold()
-        self.step = 0
-        self.got = []
-        self.show_step()
+            self.win.nav.pop()
 
     def restart(self):
         self.second.set_visible(False)
         self.button.set_visible(True)
-        self.step = 0
-        self.got = []
-        self.show_step()
+        self.mode = 'again'
+        self.on_button()
 
     def start_measure(self):
-        self.samples = []
-        self.ticks = 0
-        self.frame.set_visible(True)
-        self.sounds.play('tick')
+        if not self.running:
+            return False
+        self.page.set_title('Keep waving')
+        self.n = 0
+        self.frame(True)
+        self.sounds('tick')
         GLib.timeout_add(SAMPLE_MS, self.sample)
         return False
 
     def sample(self):
+        if not self.running:
+            return False
         try:
-            self.samples.append([rd(self.dev, f'in_accel_{a}_raw') for a in AXES])
+            v = self.read()
+            self.pts.append(v)
+            for i in range(3):
+                self.lo[i] = min(self.lo[i], v[i])
+                self.hi[i] = max(self.hi[i], v[i])
         except OSError:
             pass
-        n = len(self.samples)
+        self.n += 1
+        spans = [h - l if h >= l else 0 for h, l in zip(self.hi, self.lo)]
+        # full swing for this place: twice the field, from the best axis
+        target = 2 * max(COMPASS_MIN_FIELD, max(spans) / 2)
+        # bars show the share of the full swing; green from the pass mark on
+        for bar, pct, s in zip(self.bars, self.pcts, spans):
+            f = min(1.0, s / target)
+            bar.set_fraction(f)
+            pct.set_label(f'{f * 100:.0f}%')
+            # green from the pass mark, white once the axis has swung all the way
+            for cls, on in (('passed', COMPASS_PASS <= f < 1.0), ('full', f >= 1.0)):
+                if on:
+                    bar.add_css_class(cls)
+                else:
+                    bar.remove_css_class(cls)
         per_s = 1000 // SAMPLE_MS
-        if n % per_s == 0 and n < MEASURE_S * per_s:
-            self.sounds.play('tick')
-        if n < MEASURE_S * per_s:
-            return True
-        self.finish_measure()
+        secs = self.n / per_s
+        self.progress.set_label(f'{int(secs)} s')
+        if secs >= COMPASS_MIN_S and all(s >= COMPASS_PASS * target for s in spans):
+            self.stop()
+            self.show_result()
+            return False
+        if secs >= COMPASS_MAX_S:
+            self.stop()
+            self.fail('Not every direction got covered. Try again, turning the phone '
+                      'over and round more, away from metal.')
+            return False
+        if self.n % per_s == 0:
+            self.sounds('tick')
+        return True
+
+    def stop(self):
+        self.running = False
+        self.frame(False)
+        self.win.rotation.release()
+
+    def show_result(self):
+        fit = sphere_fit(self.pts)
+        if fit:
+            centre, radius = fit
+        else:
+            centre = [(h + l) / 2 for h, l in zip(self.hi, self.lo)]
+            radius = statistics.mean((h - l) / 2 for h, l in zip(self.hi, self.lo))
+        self.bias = [round(c) for c in centre]
+        field = radius * UT_PER_COUNT
+        self.sounds('finished')
+        self.mode = 'result'
+        self.page.set_title('Done')
+        lines = [f'{a}: {b * UT_PER_COUNT:+.0f} uT' for a, b in zip(AXES, self.bias)]
+        note = ''
+        if not 20 <= field <= 75:
+            note = ('\n\nThat field strength is unusual for Earth (25-65 uT): there may '
+                    'be metal or a magnet nearby.')
+        self.page.set_description('Offsets found:\n' + '\n'.join(lines) +
+                                  f'\n\nEarth\'s field here: about {field:.0f} uT.' + note +
+                                  '\n\nSave them to use them from now on.')
+        self.progress.set_label('')
+        self.button.set_label('Save')
+        self.button.set_sensitive(True)
+        self.second.set_visible(True)
+
+    def fail(self, text):
+        self.sounds('error')
+        self.mode = 'failed'
+        self.page.set_title('That did not work')
+        self.page.set_description(text)
+        self.progress.set_label('')
+        self.button.set_visible(False)
+        self.second.set_visible(True)
+
+
+class TestPage(Adw.NavigationPage):
+    """A test page: header bar, content, and a poll timer while shown."""
+
+    def __init__(self, win, title, period_ms=100):
+        super().__init__(title=title)
+        self.win = win
+        self.view = Adw.ToolbarView()
+        self.view.add_top_bar(Adw.HeaderBar())
+        self.set_child(self.view)
+        self.period_ms = period_ms
+        self.alive = False
+        self.connect('shown', lambda *_: self.start())
+        self.connect('hidden', lambda *_: self.stop())
+
+    def start(self):
+        self.alive = True
+        GLib.timeout_add(self.period_ms, self._tick)
+
+    def stop(self):
+        self.alive = False
+
+    def _tick(self):
+        if not self.alive:
+            return False
+        self.tick()
+        return True
+
+    def tick(self):
+        pass
+
+
+class IrTest(TestPage):
+    def __init__(self, win):
+        super().__init__(win, 'IR blaster', period_ms=1000)
+        page = Adw.StatusPage(icon_name='network-wireless-symbolic',
+                              title='Test the IR blaster')
+        page.set_description(
+            'IR light is invisible, but most phone cameras see it (front cameras '
+            'best). Point another phone\'s camera at the top edge of this one and '
+            'tap Send: the top edge should flicker purple or white for about three '
+            'seconds.')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      halign=Gtk.Align.CENTER)
+        self.button = Gtk.Button(label='Send')
+        self.button.add_css_class('pill')
+        self.button.add_css_class('suggested-action')
+        self.button.connect('clicked', lambda *_: self.send())
+        self.result = Gtk.Label(wrap=True)
+        self.result.add_css_class('dim-label')
+        box.append(self.button)
+        box.append(self.result)
+        page.set_child(box)
+        self.view.set_content(page)
+        self.left = 0
+
+    def send(self):
+        if not os.access(IR_DEVICE, os.W_OK):
+            self.result.set_label(f'No access to {IR_DEVICE} (is the user in the '
+                                  'input group?)')
+            self.win.sounds.play('error')
+            return
+        self.button.set_sensitive(False)
+        self.left = 6
+        self.result.set_label('Sending…')
+        self.burst()
+
+    def burst(self):
+        # half a second of 38 khz on and off, as raw pulse/space pairs (us)
+        path = os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'jelly-ir-test.txt')
+        try:
+            with open(path, 'w') as f:
+                f.write('+9000 -4500 ' * 30 + '+9000\n')
+            p = subprocess.run(['ir-ctl', '-d', IR_DEVICE, '-c', '38000', '-s', path],
+                               capture_output=True, text=True, timeout=5)
+            ok = p.returncode == 0
+            err = p.stderr.strip()
+        except (OSError, subprocess.TimeoutExpired) as e:
+            ok, err = False, str(e)
+        if not ok:
+            self.result.set_label(f'ir-ctl failed: {err}')
+            self.button.set_sensitive(True)
+            self.win.sounds.play('error')
+            return
+        self.left -= 1
+        if self.left > 0:
+            GLib.timeout_add(50, self.burst)
+        else:
+            self.result.set_label('Sent. Did the camera see it flicker?')
+            self.button.set_sensitive(True)
+            self.win.sounds.play('done')
         return False
 
-    def finish_measure(self):
-        self.frame.set_visible(False)
-        cols = list(zip(*self.samples))
-        mean = [statistics.mean(c) for c in cols]
-        sd = max(statistics.pstdev(c) for c in cols)
-        if sd > STILL_SD:
-            self.sounds.play('error')
-            self.show_step('The phone moved. Try again.')
-            return
-        if any(math.dist(mean, g) < NEW_POS for g in self.got):
-            self.sounds.play('error')
-            self.show_step('That looks like a position already measured. Try again.')
-            return
-        self.sounds.play('done')
-        self.got.append(mean)
-        self.step += 1
-        if self.step < len(STEPS):
-            self.show_step()
-        else:
-            self.rotation.release()
-            self.show_result()
 
-    def save(self):
+def _edge_text(self, area, cr, w, h):
+    """Draw self.name centred along each edge, its baseline facing inwards."""
+    fg = area.get_color()
+    cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.9)
+    layout = PangoCairo.create_layout(cr)
+    layout.set_font_description(Pango.FontDescription.from_string('Sans Bold 16'))
+    layout.set_text(self.name, -1)
+    tw, th = layout.get_pixel_size()
+    pad = 16
+    # (centre of the text, rotation): top reads normally, bottom upside down,
+    # left from bottom to top, right from top to bottom
+    for x, y, angle in ((w / 2, pad + th / 2, 0),
+                        (w / 2, h - pad - th / 2, math.pi),
+                        (pad + th / 2, h / 2, -math.pi / 2),
+                        (w - pad - th / 2, h / 2, math.pi / 2)):
+        cr.save()
+        cr.translate(x, y)
+        cr.rotate(angle)
+        cr.move_to(-tw / 2, -th / 2)
+        PangoCairo.show_layout(cr, layout)
+        cr.restore()
+
+
+class RotationTest(TestPage):
+    """What auto-rotate sees: iio-sensor-proxy's orientation, in each corner."""
+
+    def __init__(self, win):
+        super().__init__(win, 'Rotation', period_ms=100)
+        overlay = Gtk.Overlay()
+        # the name along each edge, turned to read from that side
+        self.edges = Gtk.DrawingArea(hexpand=True, vexpand=True)
+        self.edges.set_draw_func(self.draw_edges)
+        overlay.set_child(self.edges)
+        self.name = ''
+        mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER,
+                      margin_start=48, margin_end=48)
+        self.big = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.big.add_css_class('title-1')
+        self.raw = Gtk.Label(justify=Gtk.Justification.CENTER)
+        self.raw.add_css_class('monospace')
+        self.raw.add_css_class('dim-label')
+        hint = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER,
+                         label='Turn the phone: the screen should follow, and the '
+                               'name here should match how you hold it.')
+        hint.add_css_class('dim-label')
+        mid.append(self.big)
+        mid.append(self.raw)
+        mid.append(hint)
+        overlay.add_overlay(mid)
+        self.view.set_content(overlay)
+        self.acc = find_device('sh3001')
+        self.proxy = None
         try:
-            with open(BIAS_FILE, 'w') as f:
-                f.write(' '.join(str(b) for b in self.bias) + '\n')
-            for a, b in zip(AXES, self.bias):
-                wr(self.dev, f'in_accel_{a}_calibbias', b)
-        except OSError as e:
-            self.sounds.play('error')
-            self.page.set_description(f'Could not save: {e}')
-            return
-        self.saved = True
-        self.mode = 'saved'
-        self.page.set_title('Saved')
-        self.page.set_description('Auto-rotate now uses the new offsets.')
-        self.button.set_label('Close')
-        self.second.set_visible(False)
+            self.proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SYSTEM, Gio.DBusProxyFlags.NONE, None,
+                'net.hadess.SensorProxy', '/net/hadess/SensorProxy',
+                'net.hadess.SensorProxy', None)
+        except GLib.Error:
+            pass
+        self.claimed = False
 
-    def on_close(self, *_):
-        self.rotation.release()
-        if self.old_bias is not None and not self.saved:
+    def start(self):
+        if self.proxy:
             try:
-                for a, b in zip(AXES, self.old_bias):
-                    wr(self.dev, f'in_accel_{a}_calibbias', b)
+                self.proxy.call_sync('ClaimAccelerometer', None, 0, 2000, None)
+                self.claimed = True
+            except GLib.Error:
+                pass
+        super().start()
+
+    def stop(self):
+        super().stop()
+        if self.proxy and self.claimed:
+            try:
+                self.proxy.call_sync('ReleaseAccelerometer', None, 0, 2000, None)
+            except GLib.Error:
+                pass
+            self.claimed = False
+
+    draw_edges = _edge_text
+
+    def tick(self):
+        state = 'no sensor service'
+        if self.proxy:
+            v = self.proxy.get_cached_property('AccelerometerOrientation')
+            if v is not None:
+                state = v.unpack()
+        name = ORIENTATIONS.get(state, state)
+        if name != self.name:
+            self.name = name
+            self.edges.queue_draw()
+        self.big.set_label(name)
+        if self.acc:
+            try:
+                g = [rd(self.acc, f'in_accel_{a}_raw') / ONE_G for a in AXES]
+                self.raw.set_label('x {:+.2f}  y {:+.2f}  z {:+.2f} g'.format(*g))
             except OSError:
                 pass
+
+
+def heading(acc, mag):
+    """Tilt-compensated compass heading in degrees (0 north, 90 east) of the
+    phone's top edge, from gravity and the field in the same frame; android's
+    getRotationMatrix method."""
+    ax, ay, az = acc
+    ex, ey, ez = mag
+    hx, hy, hz = ey * az - ez * ay, ez * ax - ex * az, ex * ay - ey * ax
+    nh = math.sqrt(hx * hx + hy * hy + hz * hz)
+    na = math.sqrt(ax * ax + ay * ay + az * az)
+    if nh < 1e-6 or na < 1e-6:
+        return None
+    hx, hy, hz = hx / nh, hy / nh, hz / nh
+    ax, ay, az = ax / na, ay / na, az / na
+    my = az * hx - ax * hz
+    return math.degrees(math.atan2(hy, my)) % 360
+
+
+class CompassTest(TestPage):
+    def __init__(self, win):
+        super().__init__(win, 'Compass', period_ms=100)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      margin_top=12, margin_bottom=12, margin_start=12, margin_end=12)
+        self.area = Gtk.DrawingArea(vexpand=True)
+        self.area.set_draw_func(self.draw)
+        self.label = Gtk.Label()
+        self.label.add_css_class('title-1')
+        self.info = Gtk.Label(justify=Gtk.Justification.CENTER, wrap=True)
+        self.info.add_css_class('dim-label')
+        hint = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER,
+                         label='The red end points north. Compare with another '
+                               'compass, away from metal.')
+        hint.add_css_class('dim-label')
+        for w in (self.area, self.label, self.info, hint):
+            box.append(w)
+        self.view.set_content(box)
+        self.acc = find_device('sh3001')
+        self.mag = find_device('st480ms')
+        self.deg = None
+        self.smooth = None
+
+    def tick(self):
+        if not (self.acc and self.mag):
+            self.label.set_label('Sensor not found')
+            return
+        try:
+            a = [rd(self.acc, f'in_accel_{x}_raw') for x in AXES]
+            m = [rd(self.mag, f'in_magn_{x}_raw') for x in AXES]
+        except OSError:
+            return
+        m = [sum(r[i] * m[i] for i in range(3)) for r in MAGN_TO_ACCEL]
+        field = math.sqrt(sum(v * v for v in m)) * UT_PER_COUNT
+        d = heading(a, m)
+        if d is None:
+            return
+        # smooth on the circle
+        if self.smooth is None:
+            self.smooth = [math.cos(math.radians(d)), math.sin(math.radians(d))]
+        else:
+            k = 0.3
+            self.smooth[0] += k * (math.cos(math.radians(d)) - self.smooth[0])
+            self.smooth[1] += k * (math.sin(math.radians(d)) - self.smooth[1])
+        self.deg = math.degrees(math.atan2(self.smooth[1], self.smooth[0])) % 360
+        names = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']
+        self.label.set_label(f'{self.deg:.0f}° {names[round(self.deg / 45) % 8]}')
+        note = '' if 20 <= field <= 75 else '  (unusual: metal or a magnet near, or not calibrated)'
+        self.info.set_label(f'field {field:.0f} uT{note}')
+        self.area.queue_draw()
+
+    def draw(self, area, cr, w, h):
+        r = min(w, h) / 2 - 10
+        cx, cy = w / 2, h / 2
+        fg = area.get_color()
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.3)
+        cr.set_line_width(3)
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.stroke()
+        if self.deg is None:
+            return
+        # the needle: north is -heading from the phone's top edge
+        t = math.radians(-self.deg)
+        nx, ny = math.sin(t), -math.cos(t)
+        cr.set_line_width(10)
+        cr.set_source_rgb(0.88, 0.11, 0.14)
+        cr.move_to(cx, cy)
+        cr.line_to(cx + nx * r * 0.85, cy + ny * r * 0.85)
+        cr.stroke()
+        cr.set_source_rgba(fg.red, fg.green, fg.blue, 0.6)
+        cr.move_to(cx, cy)
+        cr.line_to(cx - nx * r * 0.85, cy - ny * r * 0.85)
+        cr.stroke()
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='Sensor calibration')
+        self.set_default_size(400, 700)
+        self.sounds = Sounds()
+        self.rotation = RotationHold()
+
+        self.nav = Adw.NavigationView()
+        home = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(
+            title='Calibration',
+            description='Each phone needs this once after installing, and again if '
+                        'auto-rotate or the compass point the wrong way.')
+        for title, sub, icon, flow in (
+            ('Motion sensor', 'Auto-rotate. Six still positions.',
+             'screen-rotate-symbolic', AccelFlow),
+            ('Compass', 'The phone\'s own magnetism. Wave it in a figure of eight.',
+             'find-location-symbolic', CompassFlow),
+        ):
+            row = Adw.ActionRow(title=title, subtitle=sub, activatable=True)
+            row.add_prefix(Gtk.Image.new_from_icon_name(icon))
+            row.add_suffix(Gtk.Image.new_from_icon_name('go-next-symbolic'))
+            row.connect('activated', lambda _r, f=flow: self.nav.push(f(self)))
+            group.add(row)
+        home.add(group)
+        tests = Adw.PreferencesGroup(title='Sensor test')
+        for title, sub, icon, page in (
+            ('IR blaster', 'Send a burst to watch through another camera.',
+             'network-wireless-symbolic', IrTest),
+            ('Rotation', 'What auto-rotate sees.', 'screen-rotate-symbolic', RotationTest),
+            ('Compass', 'A needle that should point north.',
+             'find-location-symbolic', CompassTest),
+        ):
+            row = Adw.ActionRow(title=title, subtitle=sub, activatable=True)
+            row.add_prefix(Gtk.Image.new_from_icon_name(icon))
+            row.add_suffix(Gtk.Image.new_from_icon_name('go-next-symbolic'))
+            row.connect('activated', lambda _r, p=page: self.nav.push(p(self)))
+            tests.add(row)
+        home.add(tests)
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        view.set_content(home)
+        self.nav.add(Adw.NavigationPage(child=view, title='Sensor calibration'))
+
+        overlay = Gtk.Overlay(child=self.nav)
+        self.frame = Gtk.Box(hexpand=True, vexpand=True, can_target=False)
+        self.frame.add_css_class('measuring-frame')
+        self.frame.set_visible(False)
+        overlay.add_overlay(self.frame)
+        self.set_content(overlay)
+        self.connect('close-request', self.on_close)
+
+    def on_close(self, *_):
+        page = self.nav.get_visible_page()
+        if isinstance(page, Flow):
+            page.leave()
         return False
 
 

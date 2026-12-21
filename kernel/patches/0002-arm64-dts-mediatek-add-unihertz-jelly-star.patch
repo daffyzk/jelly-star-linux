@@ -1,7 +1,7 @@
 Subject: arm64: dts: mediatek: add the Unihertz Jelly Star
 
 Board devicetree for the Unihertz Jelly Star (MT6789): display, touch, charger,
-gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front camera, IMU (SH3001 on spi2).
+gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front camera, IMU (SH3001 on spi2), compass (ST480MS on i2c1).
 Also labels the VDEC power domain in mt6789.dtsi.
 ---
 --- a/arch/arm64/boot/dts/mediatek/Makefile
@@ -27,7 +27,7 @@ Also labels the VDEC power domain in mt6789.dtsi.
  						         <&vdecsys CLK_VDE2_VDEC_CKEN>,
 --- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
-@@ -0,0 +1,1374 @@
+@@ -0,0 +1,1395 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Unihertz Jelly Star (MT6789 / Helio G99), stage A bring-up.
@@ -943,6 +943,14 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		};
 +	};
 +
++	/* the compass's i2c lines, which stock hands to the scp (scp_scl0/sda0, mode 2) */
++	compass_i2c_pins: compass-i2c-pins {
++		pins-i2c {
++			pinmux = <PINMUX_GPIO132__FUNC_SCL1>,
++				 <PINMUX_GPIO133__FUNC_SDA1>;
++		};
++	};
++
 +	disp_pwm0_pins: disp-pwm0-pins {
 +		pins-pwm {
 +			pinmux = <PINMUX_GPIO84__FUNC_DISP_PWM>;
@@ -1364,6 +1372,19 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +			pinmux = <PINMUX_GPIO126__FUNC_CMMCLK0>;
 +			drive-strength = <4>;
 +		};
++	};
++};
++
++/* senodia st480ms magnetometer, on the scp's i2c on stock */
++&i2c1 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&compass_i2c_pins>;
++	clock-frequency = <400000>;
++	status = "okay";
++
++	magnetometer@c {
++		compatible = "senodia,st480ms";
++		reg = <0x0c>;
 +	};
 +};
 +

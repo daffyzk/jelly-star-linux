@@ -27,7 +27,7 @@ Every phone has its own offsets, so do this once after installing (and
 again if rotation picks the wrong direction):
 
 - **Sensor calibration app** (`jelly-sensor-calibration`, in the app
-  drawer). It shows six positions one at a time: upright, upside down, left
+  drawer), "Motion sensor" on its start screen. It shows six positions one at a time: upright, upside down, left
   edge down, right edge down, flat screen up, flat screen down. For each,
   tap Measure and hold the phone still. After a second it beeps once a
   second for three seconds, with a green frame round the screen, and gives
@@ -57,6 +57,56 @@ installed.
 
 ## Compass (Senodia ST480MS)
 
-On the SCP's I2C (gpio 132/133 in mode 2); it answers at 0x0c with the
-pins switched to GPIO. The AP's `i2c1` can use those pins (mode 1). No
-driver yet.
+On stock the compass also belongs to the SCP: it sits on the SCP's I2C
+(gpio 132/133 in mode 2, `SCP_SCL0`/`SCP_SDA0`) at address 0x0c. In mode 1
+the same pins are the AP's `i2c1`, which the board devicetree enables with
+a `senodia,st480ms` node.
+
+There is no public datasheet. What our driver
+(`kernel/modules/jelly-imu/st480ms.c`) relies on was measured on the phone,
+with hints from the stock SCP firmware (which register it writes when):
+
+- writing 0x01 to register 0x10 starts one measurement;
+- eight bytes from register 0x00 hold a status byte (bit 0 set once the
+  measurement is in), then x, y and z as signed little-endian 16-bit;
+- 0.15 uT per count (the factor the stock firmware applies);
+- stock writes 0x00 to register 0x31 when it probes the chip; the driver
+  does the same.
+
+It is an IIO device (`st480ms`) with raw x, y, z and a scale of 0.0015
+gauss per count. Readings include a large fixed offset from the phone's own
+magnets (around 200 uT on the test phone, against Earth's 25-65 uT).
+
+### Calibrating the compass
+
+"Compass" in the sensor calibration app removes that offset (hard iron).
+Tap Start and wave the phone in a figure of eight, turning it every way,
+away from metal. It beeps once a second with the green frame on and
+measures for at least ten seconds. The local field is estimated from the
+best-covered axis (an axis turned from along the field to against it swings
+twice the field), and it passes once every axis has swung through 80% of
+that; three bars show how far each is, turning green at 80% and white at 100%. Then it gives the higher beep and
+shows the offsets and the field strength it saw (Earth's is 25-65 uT; far
+outside that means something magnetic was near). The offsets are the
+centre of a sphere fitted to all the samples, which works with partial
+coverage. Save writes `/var/lib/jelly/compass-bias`
+("x y z", raw counts) and applies it; the driver subtracts it through
+`in_magn_{x,y,z}_calibbias`, and `71-jelly-imu.rules` loads it at boot
+(`jelly-imu-calib <dev> magn`).
+
+## Sensor test
+
+The calibration app's "Sensor test" section checks the results:
+
+- **IR blaster**: sends about three seconds of 38 kHz bursts; watch the top
+  edge through another phone's camera (front cameras see IR best).
+  `71-jelly-ir.rules` lets the input group use `/dev/lirc0`.
+- **Rotation**: what iio-sensor-proxy reports (what auto-rotate follows),
+  shown in all four corners, with the accelerometer's live values.
+- **Compass**: a needle and heading, tilt compensated with the
+  accelerometer (Android's getRotationMatrix method), and the field
+  strength. The compass axes are mapped onto the accelerometer's by
+  `MAGN_TO_ACCEL` in the app.
+
+Still to do: a mount matrix for the compass in the devicetree, and a heading
+for other apps (iio-sensor-proxy has no polled compass support).
