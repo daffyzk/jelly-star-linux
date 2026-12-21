@@ -43,6 +43,9 @@ pacman -S --noconfirm --needed hyprland quickshell omamobile-shell omamobile-oma
 	omamobile-owl-widgets omamobile-apps sddm uwsm seatd omarchy omarchy-settings \
 	networkmanager squeekboard extra/mesa extra/vulkan-panfrost
 
+say "sensors: iio-sensor-proxy for the sh3001 (auto-rotate, docs/sensors.md)"
+pacman -S --noconfirm --needed iio-sensor-proxy
+
 say "omarchy base packages, minus omamobile's skip list and what aarch64 lacks"
 curl -fsSL -o "$tmp/skip" "$raw/rootfs/packages.omarchy-skip"
 skip=$(sed -e 's/#.*//' -e 's/[[:space:]]//g' "$tmp/skip" | grep -v '^$' || true)

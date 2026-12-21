@@ -1,7 +1,7 @@
 Subject: arm64: dts: mediatek: add the Unihertz Jelly Star
 
 Board devicetree for the Unihertz Jelly Star (MT6789): display, touch, charger,
-gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front camera.
+gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front camera, IMU (SH3001 on spi2).
 Also labels the VDEC power domain in mt6789.dtsi.
 ---
 --- a/arch/arm64/boot/dts/mediatek/Makefile
@@ -27,7 +27,7 @@ Also labels the VDEC power domain in mt6789.dtsi.
  						         <&vdecsys CLK_VDE2_VDEC_CKEN>,
 --- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
 +++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
-@@ -0,0 +1,1341 @@
+@@ -0,0 +1,1374 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Unihertz Jelly Star (MT6789 / Helio G99), stage A bring-up.
@@ -933,6 +933,16 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		};
 +	};
 +
++	/* the imu's spi lines, which stock hands to the scp (scp_spi1, mode 2) */
++	imu_spi_pins: imu-spi-pins {
++		pins-spi {
++			pinmux = <PINMUX_GPIO38__FUNC_SPI2_CLK>,
++				 <PINMUX_GPIO39__FUNC_SPI2_CSB>,
++				 <PINMUX_GPIO40__FUNC_SPI2_MO>,
++				 <PINMUX_GPIO41__FUNC_SPI2_MI>;
++		};
++	};
++
 +	disp_pwm0_pins: disp-pwm0-pins {
 +		pins-pwm {
 +			pinmux = <PINMUX_GPIO84__FUNC_DISP_PWM>;
@@ -1024,6 +1034,29 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +	pinctrl-names = "default";
 +	pinctrl-0 = <&ir_tx_pins>;
 +	status = "okay";
++};
++
++/*
++ * senodia sh3001 accelerometer and gyroscope. on stock it belongs to the scp
++ * sensor hub (scp_spi1 on gpio 38-41); without the scp the same pins carry
++ * the application processor's spi2. spi mode 3.
++ */
++&spi2 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&imu_spi_pins>;
++	status = "okay";
++
++	imu@0 {
++		compatible = "senodia,sh3001";
++		reg = <0>;
++		spi-max-frequency = <1000000>;
++		spi-cpol;
++		spi-cpha;
++		/* checked on the phone: the chip sits turned 180 degrees in the screen plane */
++		mount-matrix = "-1", "0", "0",
++			       "0", "-1", "0",
++			       "0", "0", "1";
++	};
 +};
 +
 +/* arm mali-g57 mc2 on panfrost, as on the zinwa q25 (same soc) */

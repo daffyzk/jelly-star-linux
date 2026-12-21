@@ -42,7 +42,9 @@ Checked on the first phone, December 2026.
 | IR blaster | Partly | `/dev/lirc0` (pwm-ir-tx); signal verified, no device has answered yet |
 | Front camera | Works | IMX219 through our camsv raw capture driver (`kernel/modules/jelly-cam`) and libcamera's software ISP; 30 fps preview, 8 MP stills in omacam |
 | Main camera | No | Samsung S5KGM2 answers on its bus; no sensor driver yet |
-| GPS, NFC, sensors | No | Sensors sit behind the SCP co-processor |
+| Accelerometer, gyroscope, auto-rotate | Works | SH3001 on spi2, our IIO driver, iio-sensor-proxy; see docs/sensors.md |
+| Compass | No | ST480MS answers on the SCP's I2C pins; no driver yet |
+| GPS, NFC, light and proximity | No | |
 
 ## Layout
 
