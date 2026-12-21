@@ -131,6 +131,15 @@ The phone boots to the Omarchy lock screen. Swipe up and enter the PIN. The pass
 mode of the lock screen is broken on this phone (the on-screen keyboard flickers on the empty
 field), so the setup selects the PIN mode.
 
+## 9. Camera app
+
+```sh
+tools/jssh.sh 'bash -s' < tools/install-jellycam.sh
+```
+
+Builds jellycam (`apps/jellycam`, see its README) on the phone and adds it to the app drawer as
+Jellycam. It takes the cameras directly, so close it before using another camera app.
+
 ## Day to day
 
 - Reboot to fastboot from Linux: `systemctl reboot --reboot-argument=bootloader`.

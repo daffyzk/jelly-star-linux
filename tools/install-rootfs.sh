@@ -74,6 +74,10 @@ mkdir -p "$ov/usr/lib/jelly/gnss"
 cp "$top/tools/lpextract.py" "$top/tools/gnss/build-gnss-root.py" "$top/tools/gnss/props" \
 	"$out/gnss-stubs/jelly-gnss" "$out/gnss-stubs/propstub.so" "$ov/usr/lib/jelly/gnss/"
 cp "$out/jelly-modules/connsys/"*.ko "$ov/usr/lib/jelly/connsys/"
+# jellycam, our camera app: built on the phone by tools/install-jellycam.sh
+mkdir -p "$ov/usr/src"
+cp -a "$top/apps/jellycam" "$ov/usr/src/"
+rm -rf "$ov/usr/src/jellycam/build"
 cp "$top/private/firmware/"* "$ov/lib/firmware/"
 cp "$pubkey" "$ov/root/.ssh/authorized_keys"
 # the initramfs falls back to its telnet shell after two boots that never reach this unit

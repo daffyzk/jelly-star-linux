@@ -40,8 +40,8 @@ Checked on the first phone, December 2026.
 | Fingerprint (Sunwave SW8233) | No | Research only: the sensor is reachable through the TEE, no matching yet |
 | Mobile data, calls, SMS | Not attempted | The Zinwa port has LTE data on the same SoC |
 | IR blaster | Partly | `/dev/lirc0` (pwm-ir-tx); signal verified, no device has answered yet |
-| Front camera | Works | IMX219 through our camsv raw capture driver (`kernel/modules/jelly-cam`) and libcamera's software ISP; 30 fps preview, 8 MP stills in omacam |
-| Main camera | Partly | Samsung S5KGM2, our sensor driver (`kernel/modules/jelly-cam/s5kgm2.c`): 12 MP stills, 1984x1112 preview; no autofocus yet (DW9800W), colours not calibrated |
+| Front camera | Works | IMX219 through our camsv raw capture driver (`kernel/modules/jelly-cam`); 8 MP stills, fixed focus. Our app jellycam (`apps/jellycam`), or libcamera's software ISP for other apps |
+| Main camera | Works | Samsung S5KGM2, our sensor driver (`kernel/modules/jelly-cam/s5kgm2.c`) with DW9800W autofocus: 12 MP stills with zero shutter lag in jellycam (contrast AF, tap to focus). Colours not calibrated, noisy in low light |
 | Accelerometer, gyroscope, auto-rotate | Works | SH3001 on spi2, our IIO driver, iio-sensor-proxy; see docs/sensors.md |
 | Compass | Partly | ST480MS on i2c1, our IIO driver reads raw values; calibration and heading not done (docs/sensors.md) |
 | GPS | No | Stock `mnld` and GPS HAL in an Android root built on the phone, NMEA to GeoClue ([docs/gnss.md](docs/gnss.md)); receiver sees no satellites yet, even outdoors |
@@ -53,7 +53,8 @@ Checked on the first phone, December 2026.
 | :--- | :--- |
 | `kernel/patches/` | Our kernel changes, applied on top of Linux 7.3.3 and the Zinwa SoC patches |
 | `kernel/vendor-drivers/` | Build fixes for the Zinwa port's vendor Wi-Fi/Bluetooth drivers |
-| `kernel/modules/` | Out-of-tree modules: audio, low-power handshake, video decoder |
+| `kernel/modules/` | Out-of-tree modules: audio, low-power handshake, video decoder, cameras, sensors |
+| `apps/jellycam/` | Our camera app (C, GTK4, GLES): raw frames into shaders, zero-lag shutter, autofocus |
 | `kernel/jellystar.config` | Kernel config, on top of the Zinwa base config |
 | `initramfs/` | The initramfs: USB networking, telnet, hand-over to Arch on `userdata` |
 | `rootfs/` | Files added to Arch: services, Wi-Fi/BT helpers, audio UCM, network config |
