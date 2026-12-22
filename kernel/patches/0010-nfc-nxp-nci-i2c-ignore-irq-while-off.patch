@@ -1,0 +1,39 @@
+Subject: nfc: nxp-nci: i2c: ignore irq while the chip is off
+
+The TMS THN31 on the Jelly Star speaks NCI 2.0 over I2C with the NXP framing, so
+the nxp-nci driver runs it. Unlike NXP's chips it drives its IRQ line high while
+VEN is low. Each power-off then raised an interrupt in cold mode, which the
+driver records as a hard fault; only the next power-off cleared it, so every
+power-on after the first failed (writes return the fault, reads are skipped).
+Ignore interrupts in cold mode and clear the fault on every mode change.
+---
+--- a/drivers/nfc/nxp-nci/i2c.c	2026-12-21 21:28:52.728726690 -0300
++++ b/drivers/nfc/nxp-nci/i2c.c	2026-12-21 21:29:01.719706220 -0300
+@@ -52,8 +52,11 @@
+ 	gpiod_set_value_cansleep(phy->gpiod_en, (mode != NXP_NCI_MODE_COLD) ? 1 : 0);
+ 	usleep_range(10000, 15000);
+ 
+-	if (mode == NXP_NCI_MODE_COLD)
+-		phy->hard_fault = 0;
++	/*
++	 * a fault seen while the chip was off or in another mode says nothing about the
++	 * mode starting now
++	 */
++	phy->hard_fault = 0;
+ 
+ 	return 0;
+ }
+@@ -222,8 +225,11 @@
+ 		r = nxp_nci_i2c_fw_read(phy, &skb);
+ 		break;
+ 	case NXP_NCI_MODE_COLD:
+-		r = -EREMOTEIO;
+-		break;
++		/*
++		 * some compatible chips (tms thn31) drive irq high while powered off:
++		 * nothing to read, and no fault either
++		 */
++		goto exit_irq_handled;
+ 	}
+ 
+ 	if (r == -EREMOTEIO) {

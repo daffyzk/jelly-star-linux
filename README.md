@@ -45,7 +45,8 @@ Checked on the first phone, December 2026.
 | Accelerometer, gyroscope, auto-rotate | Works | SH3001 on spi2, our IIO driver, iio-sensor-proxy; see docs/sensors.md |
 | Compass | Partly | ST480MS on i2c1, our IIO driver reads raw values; calibration and heading not done (docs/sensors.md) |
 | GPS | No | Stock `mnld` and GPS HAL in an Android root built on the phone, NMEA to GeoClue ([docs/gnss.md](docs/gnss.md)); receiver sees no satellites yet, even outdoors |
-| NFC, light and proximity | No | |
+| NFC | Partly | TMS THN31 on i2c3 via mainline nxp-nci (patch 0010): powers on, NCI 2.0 handshake works; no tag detected yet |
+| Light and proximity | No | Possibly not connected on this unit |
 
 ## Layout
 

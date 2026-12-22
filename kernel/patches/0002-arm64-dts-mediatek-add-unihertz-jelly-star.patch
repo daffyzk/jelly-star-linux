@@ -1,11 +1,12 @@
 Subject: arm64: dts: mediatek: add the Unihertz Jelly Star
 
 Board devicetree for the Unihertz Jelly Star (MT6789): display, touch, charger,
-gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front and main cameras (IMX219 on i2c4, S5KGM2 on i2c8), IMU (SH3001 on spi2), compass (ST480MS on i2c1).
+gauge, USB-C, GPU, audio, Wi-Fi/Bluetooth (connsys), CPU idle states, video decoder, rear flash, notification LED, IR blaster, front and main cameras (IMX219 on i2c4, S5KGM2 on i2c8), IMU (SH3001 on spi2), compass (ST480MS on i2c1), NFC (TMS THN31 on i2c3).
 Also labels the VDEC power domain in mt6789.dtsi.
 ---
---- a/arch/arm64/boot/dts/mediatek/Makefile
-+++ b/arch/arm64/boot/dts/mediatek/Makefile
+diff -urN a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+--- a/arch/arm64/boot/dts/mediatek/Makefile	2026-12-21 09:37:17.254339879 -0300
++++ b/arch/arm64/boot/dts/mediatek/Makefile	2026-12-21 21:52:39.647440884 -0300
 @@ -3,6 +3,7 @@
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
@@ -14,8 +15,9 @@ Also labels the VDEC power domain in mt6789.dtsi.
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-evb.dtb
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6795-sony-xperia-m5.dtb
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6797-evb.dtb
---- a/arch/arm64/boot/dts/mediatek/mt6789.dtsi
-+++ b/arch/arm64/boot/dts/mediatek/mt6789.dtsi
+diff -urN a/arch/arm64/boot/dts/mediatek/mt6789.dtsi b/arch/arm64/boot/dts/mediatek/mt6789.dtsi
+--- a/arch/arm64/boot/dts/mediatek/mt6789.dtsi	2026-12-21 09:37:17.254339879 -0300
++++ b/arch/arm64/boot/dts/mediatek/mt6789.dtsi	2026-12-21 21:52:39.628440943 -0300
 @@ -606,7 +606,7 @@
  						status = "disabled";
  					};
@@ -25,9 +27,10 @@ Also labels the VDEC power domain in mt6789.dtsi.
  						reg = <MT6789_POWER_DOMAIN_VDEC>;
  						clocks = <&topckgen CLK_TOP_VDEC_SEL>,
  						         <&vdecsys CLK_VDE2_VDEC_CKEN>,
---- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
-+++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
-@@ -0,0 +1,1462 @@
+diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
+--- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts	1969-12-31 21:00:00.000000000 -0300
++++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts	2026-12-21 21:52:39.666440826 -0300
+@@ -0,0 +1,1481 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Unihertz Jelly Star (MT6789 / Helio G99), stage A bring-up.
@@ -754,10 +757,21 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +	};
 +};
 +
-+/* nfc thn31 @28 */
++/* nfc: tms thn31 @28, nci over i2c framed like nxp's chips */
 +&i2c3 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&nfc_i2c_pins>;
 +	clock-frequency = <100000>;
 +	status = "okay";
++
++	nfc@28 {
++		compatible = "nxp,nxp-nci-i2c";
++		reg = <0x28>;
++		/* rising edge: the chip drives the line high while off (ven low) */
++		interrupts-extended = <&pio 1 IRQ_TYPE_EDGE_RISING>;
++		enable-gpios = <&pio 57 GPIO_ACTIVE_HIGH>;
++		firmware-gpios = <&pio 21 GPIO_ACTIVE_HIGH>;
++	};
 +};
 +
 +/* rt1711h tcpc @4e, rt9471 charger @53, unknown @18 */
@@ -948,6 +962,14 @@ Also labels the VDEC power domain in mt6789.dtsi.
 +		pins-i2c {
 +			pinmux = <PINMUX_GPIO132__FUNC_SCL1>,
 +				 <PINMUX_GPIO133__FUNC_SDA1>;
++		};
++	};
++
++	/* nfc i2c lines: the bootloader leaves them in mode 7 */
++	nfc_i2c_pins: nfc-i2c-pins {
++		pins-i2c {
++			pinmux = <PINMUX_GPIO136__FUNC_SCL3>,
++				 <PINMUX_GPIO137__FUNC_SDA3>;
 +		};
 +	};
 +

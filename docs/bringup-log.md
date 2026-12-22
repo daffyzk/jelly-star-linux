@@ -1029,3 +1029,26 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
 - It sets the LED triggers to `none` while lit and gives them back to `pattern` (feedbackd)
   afterwards. Colour: red 170, green 255 (equal red and green reads orange on this LED, red 90
   read green).
+
+## NFC (2026-12-21)
+
+- Chip: TMS THN31 (TsingMicro) at i2c3 0x28. IRQ GPIO1 (EINT 1), VEN GPIO57, firmware
+  download GPIO21. Stock driver `tms_thn31.ko` is MediaTek's copy of NXP's NFC driver; the
+  chip speaks NCI 2.0 over I2C with NXP's framing (3-byte header, IRQ high while data waits).
+- The bootloader leaves GPIO136/137 in mode 7: i2c3 timed out until the dts muxed them to
+  SCL3/SDA3 (mode 1).
+- Mainline `nxp-nci-i2c` binds it (dts node with enable/firmware gpios). Kernel patch 0010:
+  the THN31 drives IRQ high while VEN is low, which the driver took as a hard fault in cold
+  mode and never cleared, so every power-on after the first failed. With the patch, power
+  cycles are clean and replies come in about 3 ms.
+- Handshake verified: CORE_RESET rsp + ntf (NCI 2.0, manufacturer 0x73), CORE_INIT (2.0 form),
+  vendor extension `2F 02 00` accepted.
+- Not working yet: no tag detected. RF_DISCOVER is accepted (status 0), but:
+  - under the kernel driver nothing arrives during a 15 s poll (card on the back);
+  - from userspace (driver unbound, same commands) the chip raises IRQ right after discovery
+    starts and then holds the I2C bus (every transfer times out until VEN is cycled), with or
+    without the stock config, with or without metal nearby.
+  Stock sends `TMS_CORE_CONF`, `TMS_CORE_CONF_EXTN` and twelve `TMS_RF_CONF_BLK`s (all accepted)
+  from `libnfc-tms*.conf`; the NXP-style crystal clock parameter (A0 03) is rejected (0x09).
+  Next: trace what stock Android's HAL sends (logcat with the HAL's debug level, or the i2c
+  traffic) and replay that; also check whether the chip needs its firmware downloaded.
