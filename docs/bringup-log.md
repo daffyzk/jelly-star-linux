@@ -1050,5 +1050,39 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
     without the stock config, with or without metal nearby.
   Stock sends `TMS_CORE_CONF`, `TMS_CORE_CONF_EXTN` and twelve `TMS_RF_CONF_BLK`s (all accepted)
   from `libnfc-tms*.conf`; the NXP-style crystal clock parameter (A0 03) is rejected (0x09).
-  Next: trace what stock Android's HAL sends (logcat with the HAL's debug level, or the i2c
-  traffic) and replay that; also check whether the chip needs its firmware downloaded.
+- Root cause of the bus hangs: the bootloader leaves a pull-up on GPIO1 (the IRQ pin). When the
+  chip lets go of the pin (VEN off, or standby between polls once discovery runs) the line read
+  high, so the reader treated it as "data waiting" and read a sleeping chip, which hangs I2C. The
+  dts now sets a pull-down (pinconf shows it); with it, polling runs without errors or hangs.
+  Tag detection with the pull-down is not tested yet (parked by user 2026-12-22).
+- Stock HAL facts (from the phone's own nfc_nci.thn31.tms.so, read for interoperability): it
+  reads chip parameter A0 11 (7 bytes, clock config) and writes byte 0 = TMS_SYS_CLK_FREQ_SEL,
+  byte 1 bit 3 = clock source 2 (PLL), bit 0 = xtal type 2, byte 5 = clock request delay
+  (default 10). Fresh chip reads `02 00 00 00 00 00 00`; stock wants `04 08 00 00 00 0a 00`.
+  Not set by Linux yet; may be needed for RF to work. XO_NFC (PMIC extbuf3) forced on did not
+  change the hang (that was the pull-up).
+- Next: hold a tag with the pull-down kernel; if nothing, add the A0 11 clock config (and the
+  stock RF config blocks) to the nxp-nci setup.
+
+## USB host / OTG (2026-12-22)
+
+- The USB-C port is now dual role. RT1711H (tcpm, i2c5 0x4e) decides the role from what is
+  plugged in and drives the MUSB role switch through a connector port endpoint; the RT9471's OTG
+  boost (`usb-otg-vbus`) supplies VBUS as a source. A PC still gets device mode (USB network).
+- Probe ordering took three dts fixes: `post-init-providers` on the TCPC for its vbus-supply
+  (a sibling on the same bus), the connector graph to `&usb2`, and an explicit
+  `vbus-supply = <&mt6366_vio18_reg>` on `&i2c5`. The i2c-mt65xx driver asks for an optional
+  "vbus" regulator and the regulator core also searches child nodes, so it found the TCPC's
+  vbus-supply (the OTG boost on that same bus) and deferred forever, taking the charger, gauge
+  and TCPC with it.
+- Host mode then switched correctly (VBUS on, DEVCTL 0x19 = session, A-device) but nothing ever
+  connected. Cause: POWER.SOFTCONN, the device-side D+ pull-up, stayed on from device mode, so
+  the controller never saw a device's own pull-up. Patch 0011 clears it on the switch to host
+  and keeps it off in host mode on runtime-PM context restore and in the gadget pullup work.
+  A Logitech USB receiver enumerates at boot and on hotplug; mouse works in Hyprland.
+- Video out: the MT6789 has no DisplayPort alt mode and is USB 2.0 only, so a hub's HDMI port
+  cannot work. The only route would be DisplayLink (closed userspace), laggy over USB 2.0.
+- Wi-Fi SSH: the Wi-Fi firmware drops broadcast ARP requests often enough that a PC could not
+  find the phone until the phone sent something. `jelly-wifi-announce` sends a gratuitous ARP
+  every 15 s; `tools/jssh.sh` falls back to `JELLY_WIFI_IP` when the USB link is down.
+- Not tested yet: keyboard, hub, bus-powered devices that draw more current.

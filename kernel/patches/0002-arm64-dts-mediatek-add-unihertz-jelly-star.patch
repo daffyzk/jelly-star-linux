@@ -6,7 +6,7 @@ Also labels the VDEC power domain in mt6789.dtsi.
 ---
 diff -urN a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
 --- a/arch/arm64/boot/dts/mediatek/Makefile	2026-12-21 09:37:17.254339879 -0300
-+++ b/arch/arm64/boot/dts/mediatek/Makefile	2026-12-21 21:52:39.647440884 -0300
++++ b/arch/arm64/boot/dts/mediatek/Makefile	2026-12-22 21:51:35.394094542 -0300
 @@ -3,6 +3,7 @@
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6755-evb.dtb
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6779-evb.dtb
@@ -17,7 +17,7 @@ diff -urN a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek
  dtb-$(CONFIG_ARCH_MEDIATEK) += mt6797-evb.dtb
 diff -urN a/arch/arm64/boot/dts/mediatek/mt6789.dtsi b/arch/arm64/boot/dts/mediatek/mt6789.dtsi
 --- a/arch/arm64/boot/dts/mediatek/mt6789.dtsi	2026-12-21 09:37:17.254339879 -0300
-+++ b/arch/arm64/boot/dts/mediatek/mt6789.dtsi	2026-12-21 21:52:39.628440943 -0300
++++ b/arch/arm64/boot/dts/mediatek/mt6789.dtsi	2026-12-22 21:51:35.388094519 -0300
 @@ -606,7 +606,7 @@
  						status = "disabled";
  					};
@@ -29,8 +29,8 @@ diff -urN a/arch/arm64/boot/dts/mediatek/mt6789.dtsi b/arch/arm64/boot/dts/media
  						         <&vdecsys CLK_VDE2_VDEC_CKEN>,
 diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
 --- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts	1969-12-31 21:00:00.000000000 -0300
-+++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts	2026-12-21 21:52:39.666440826 -0300
-@@ -0,0 +1,1481 @@
++++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts	2026-12-22 21:51:35.381094493 -0300
+@@ -0,0 +1,1531 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Unihertz Jelly Star (MT6789 / Helio G99), stage A bring-up.
@@ -693,8 +693,16 @@ diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/a
 +/* device mode only until the rt1711h tcpc is wired up (stage C) */
 +&usb2 {
 +	status = "okay";
-+	dr_mode = "peripheral";
++	/* role follows the type-c port (rt1711h): device to a pc, host to a hub or keyboard */
++	dr_mode = "otg";
++	usb-role-switch;
 +	maximum-speed = "high-speed";
++
++	port {
++		usb2_role: endpoint {
++			remote-endpoint = <&typec_hs>;
++		};
++	};
 +};
 +
 +&u2phy {
@@ -767,7 +775,13 @@ diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/a
 +	nfc@28 {
 +		compatible = "nxp,nxp-nci-i2c";
 +		reg = <0x28>;
-+		/* rising edge: the chip drives the line high while off (ven low) */
++		/*
++		 * the bootloader leaves a pull-up on the irq pin, so the line read high
++		 * whenever the chip let go of it (off or in standby) and reads of a
++		 * sleeping chip hung the bus: pull it down
++		 */
++		pinctrl-names = "default";
++		pinctrl-0 = <&nfc_irq_pins>;
 +		interrupts-extended = <&pio 1 IRQ_TYPE_EDGE_RISING>;
 +		enable-gpios = <&pio 57 GPIO_ACTIVE_HIGH>;
 +		firmware-gpios = <&pio 21 GPIO_ACTIVE_HIGH>;
@@ -777,6 +791,13 @@ diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/a
 +/* rt1711h tcpc @4e, rt9471 charger @53, unknown @18 */
 +&i2c5 {
 +	clock-frequency = <100000>;
++	/*
++	 * the i2c driver asks for an optional "vbus" regulator and the regulator
++	 * core searches child nodes too: without this it found the tcpc's
++	 * vbus-supply (the otg boost, on this same bus) and deferred forever.
++	 * vio18 is the 1.8 v io rail of the bus pull-ups.
++	 */
++	vbus-supply = <&mt6366_vio18_reg>;
 +	status = "okay";
 +
 +	/*
@@ -792,7 +813,7 @@ diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/a
 +		interrupts-extended = <&pio 4 IRQ_TYPE_EDGE_FALLING>;
 +		wakeup-source;
 +
-+		usb-otg-vbus-regulator {
++		otg_vbus: usb-otg-vbus-regulator {
 +			regulator-name = "usb-otg-vbus";
 +			regulator-min-microvolt = <4850000>;
 +			regulator-max-microvolt = <5300000>;
@@ -803,22 +824,31 @@ diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/a
 +
 +	/*
 +	 * richtek rt1711h type-c port controller, irq on gpio 13 (the dtbo
-+	 * overrides the base dt's gpio 42). first bring-up: sink and device
-+	 * only, so the usb gadget we depend on is never switched to host.
-+	 * sink pdo matches stock: 5 V 2 A.
++	 * overrides the base dt's gpio 42). dual role, preferring sink: a pc or
++	 * charger keeps the phone a usb device (the ssh/ncm link), a hub, otg
++	 * adapter or keyboard makes it host and the rt9471 boost supplies vbus.
++	 * sink pdo matches stock: 5 V 2 A. source: 5 V 1 A (boost limit 1.2 A).
 +	 */
 +	typec@4e {
 +		compatible = "richtek,rt1711h";
 +		reg = <0x4e>;
 +		interrupts-extended = <&pio 13 IRQ_TYPE_LEVEL_LOW>;
 +		wakeup-source;
++		vbus-supply = <&otg_vbus>;
++		/*
++		 * the tcpc and the charger share i2c5; without this fw_devlink holds
++		 * the bus on its own child and nothing on i2c5 probes
++		 */
++		post-init-providers = <&otg_vbus>;
 +
 +		connector {
 +			compatible = "usb-c-connector";
 +			label = "USB-C";
-+			power-role = "sink";
-+			data-role = "device";
-+			sink-pdos = <PDO_FIXED(5000, 2000, PDO_FIXED_USB_COMM)>;
++			power-role = "dual";
++			try-power-role = "sink";
++			data-role = "dual";
++			source-pdos = <PDO_FIXED(5000, 1000, PDO_FIXED_USB_COMM | PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)>;
++			sink-pdos = <PDO_FIXED(5000, 2000, PDO_FIXED_USB_COMM | PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)>;
 +			op-sink-microwatt = <10000000>;
 +			/*
 +			 * the battery keeps the phone up, so tcpm may open cc during
@@ -827,6 +857,18 @@ diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/a
 +			 * at boot is never reported.
 +			 */
 +			self-powered;
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++					typec_hs: endpoint {
++						remote-endpoint = <&usb2_role>;
++					};
++				};
++			};
 +		};
 +	};
 +};
@@ -966,6 +1008,14 @@ diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/a
 +	};
 +
 +	/* nfc i2c lines: the bootloader leaves them in mode 7 */
++	nfc_irq_pins: nfc-irq-pins {
++		pins-irq {
++			pinmux = <PINMUX_GPIO1__FUNC_GPIO1>;
++			input-enable;
++			bias-pull-down;
++		};
++	};
++
 +	nfc_i2c_pins: nfc-i2c-pins {
 +		pins-i2c {
 +			pinmux = <PINMUX_GPIO136__FUNC_SCL3>,

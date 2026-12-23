@@ -1,0 +1,12 @@
+[Unit]
+Description=Jelly Star: announce the Wi-Fi address (gratuitous ARP) so neighbours can reach the phone
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/jelly/jelly-wifi-announce
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

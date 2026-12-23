@@ -106,6 +106,7 @@ instead. `rm /newroot/.jelly-boot-attempts` there allows another try.
 
 ```sh
 tools/jssh.sh                   # root shell over usb (key login only)
+JELLY_WIFI_IP=<phone ip> tools/jssh.sh   # same, falls back to wi-fi when the cable is busy
 tools/phone-internet.sh         # internet for the phone through the PC, until wi-fi works
 tools/jssh.sh 'bash -s' < tools/jelly-base-setup.sh
 tools/jssh.sh reboot

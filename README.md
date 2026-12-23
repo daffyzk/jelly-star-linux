@@ -28,7 +28,7 @@ Checked on the first phone, December 2026.
 | Earpiece | Unknown | Driver path matches stock and powers up; silent on this phone (hardware suspected) |
 | Charging | Works | RT9471, held at 4.20 V on purpose |
 | Battery level | Works | OZ8806 gauge, read-only driver |
-| USB | Device mode | USB network + SSH to the PC. No host mode / OTG yet |
+| USB | Works | USB-C dual role (RT1711H): device to a PC (network + SSH), host to a mouse, keyboard or hub (patch 0011). USB 2.0 only; no video out (no DisplayPort alt mode) |
 | Suspend | Partly | s2idle with power key, RTC and Wi-Fi wake; the USB link needs a replug after resume |
 | CPU idle, clock scaling | Works | Including cluster-off states |
 | Double-tap to wake | Works | While not suspended |

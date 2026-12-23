@@ -1,0 +1,55 @@
+Subject: usb: musb: mediatek: drop the d+ pullup when switching to host
+
+The vendor-style peripheral restart sets POWER.SOFTCONN (the device-side D+
+pullup) and nothing cleared it on the way to host mode. With the pullup on, the
+D+ line idles high, the controller never sees a device's own pullup and nothing
+enumerates (DEVCTL stays 0x19: session, A-device, no FSDEV/LSDEV). Clearing it
+made a USB receiver enumerate at once on the Jelly Star (DEVCTL 0x5d).
+
+The pullup also came back later: runtime resume restores a POWER value saved
+in device mode, and the gadget pullup work sets it whenever it runs. Keep it
+off in both while the controller is a host.
+---
+diff -urN a/drivers/usb/musb/mediatek.c b/drivers/usb/musb/mediatek.c
+--- a/drivers/usb/musb/mediatek.c	2026-12-22 21:40:52.390320353 -0300
++++ b/drivers/usb/musb/mediatek.c	2026-12-22 21:47:24.204928454 -0300
+@@ -165,6 +165,13 @@
+ 	switch (role) {
+ 	case USB_ROLE_HOST:
+ 		msleep(MTK_MUSB_SESSEND_MS);
++		/*
++		 * device mode leaves the d+ pullup (softconn) on: in host mode it
++		 * holds the line high, so a device's own pullup is never seen and
++		 * nothing enumerates
++		 */
++		musb_writeb(musb->mregs, MUSB_POWER,
++			    musb_readb(musb->mregs, MUSB_POWER) & ~MUSB_POWER_SOFTCONN);
+ 		musb_set_state(musb, OTG_STATE_A_WAIT_VRISE);
+ 		devctl = musb_readb(musb->mregs, MUSB_DEVCTL) | MUSB_DEVCTL_SESSION;
+ 		musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
+diff -urN a/drivers/usb/musb/musb_core.c b/drivers/usb/musb/musb_core.c
+--- a/drivers/usb/musb/musb_core.c	2026-12-22 21:47:24.147928479 -0300
++++ b/drivers/usb/musb/musb_core.c	2026-12-22 21:47:24.204928454 -0300
+@@ -2738,6 +2738,9 @@
+ 	power &= MUSB_POWER_SUSPENDM | MUSB_POWER_RESUME;
+ 	musb->context.power &= ~(MUSB_POWER_SUSPENDM | MUSB_POWER_RESUME);
+ 	power |= musb->context.power;
++	/* the saved value may be from device mode: no d+ pullup as a host */
++	if (musb->is_host)
++		power &= ~MUSB_POWER_SOFTCONN;
+ 	musb_writeb(musb_base, MUSB_POWER, power);
+ 
+ 	musb_writew(musb_base, MUSB_INTRTXE, musb->intrtxe);
+diff -urN a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
+--- a/drivers/usb/musb/musb_gadget.c	2026-12-22 21:47:24.147928479 -0300
++++ b/drivers/usb/musb/musb_gadget.c	2026-12-22 21:47:24.204928454 -0300
+@@ -1598,7 +1598,8 @@
+ 	u8 power;
+ 
+ 	power = musb_readb(musb->mregs, MUSB_POWER);
+-	if (is_on)
++	/* never in host mode: the pullup would hide a device's own */
++	if (is_on && !musb->is_host)
+ 		power |= MUSB_POWER_SOFTCONN;
+ 	else
+ 		power &= ~MUSB_POWER_SOFTCONN;

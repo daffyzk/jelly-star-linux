@@ -1,0 +1,15 @@
+#!/bin/sh
+# the mt6789 wi-fi firmware drops some broadcast frames, and arp requests from other hosts
+# are among them: a laptop on the same network often cannot find the phone (ssh over
+# wi-fi fails with "no route to host") until the phone sends something first. announce our
+# address with a gratuitous arp every 15 s so neighbours and the access point keep it.
+while :; do
+	for dev in /sys/class/net/wlan*; do
+		[ -e "$dev" ] || continue
+		ifc=${dev##*/}
+		for a in $(ip -4 -o addr show dev "$ifc" scope global | awk '{print $4}' | cut -d/ -f1); do
+			arping -q -U -c 1 -I "$ifc" "$a" >/dev/null 2>&1
+		done
+	done
+	sleep 15
+done
