@@ -1,0 +1,37 @@
+Subject: watchdog: mtk_wdt: stop a hardware-running watchdog across suspend
+
+On the MT6789 (Unihertz Jelly Star) the bootloader leaves TOPRGU running
+with a 31 s timeout. Nobody opens /dev/watchdog, so the watchdog core pings
+it (WDOG_HW_RUNNING), but that worker does not run while the system sleeps,
+and mtk_wdt_suspend() only stopped an active (opened) watchdog. Any s2idle
+longer than what was left of the 31 s reset the phone. Stop and restart it
+across suspend when it is running in hardware too.
+---
+diff -urN a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+--- a/drivers/watchdog/mtk_wdt.c	2026-12-23 15:45:27.007966235 -0300
++++ b/drivers/watchdog/mtk_wdt.c	2026-12-23 15:45:27.044968384 -0300
+@@ -473,7 +473,13 @@
+ {
+ 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(&mtk_wdt->wdt_dev))
++	/*
++	 * the bootloader may leave the watchdog running with nobody holding
++	 * /dev/watchdog: the core pings it then, but not while the system
++	 * sleeps, so stop it in that case too
++	 */
++	if (watchdog_active(&mtk_wdt->wdt_dev) ||
++	    watchdog_hw_running(&mtk_wdt->wdt_dev))
+ 		mtk_wdt_stop(&mtk_wdt->wdt_dev);
+ 
+ 	return 0;
+@@ -483,7 +489,8 @@
+ {
+ 	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(&mtk_wdt->wdt_dev)) {
++	if (watchdog_active(&mtk_wdt->wdt_dev) ||
++	    watchdog_hw_running(&mtk_wdt->wdt_dev)) {
+ 		mtk_wdt_start(&mtk_wdt->wdt_dev);
+ 		mtk_wdt_ping(&mtk_wdt->wdt_dev);
+ 	}

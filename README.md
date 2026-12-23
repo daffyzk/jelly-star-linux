@@ -29,7 +29,7 @@ Checked on the first phone, December 2026.
 | Charging | Works | RT9471, held at 4.20 V on purpose |
 | Battery level | Works | OZ8806 gauge, read-only driver |
 | USB | Works | USB-C dual role (RT1711H): device to a PC (network + SSH), host to a mouse, keyboard or hub (patch 0011). USB 2.0 only; no video out (no DisplayPort alt mode) |
-| Suspend | Partly | s2idle with power key, RTC and Wi-Fi wake; the USB link needs a replug after resume |
+| Suspend | Partly | s2idle with power key, RTC and Wi-Fi wake; the USB link survives (patch 0012) |
 | CPU idle, clock scaling | Works | Including cluster-off states |
 | Double-tap to wake | Works | While not suspended |
 | Flashlight | Works | Dual-tone LM3643, Omamobile's torch tile, double tap on the red key |

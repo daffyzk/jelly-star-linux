@@ -1086,3 +1086,22 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
   find the phone until the phone sent something. `jelly-wifi-announce` sends a gratuitous ARP
   every 15 s; `tools/jssh.sh` falls back to `JELLY_WIFI_IP` when the USB link is down.
 - Not tested yet: keyboard, hub, bus-powered devices that draw more current.
+- Suspend: musb_suspend() cleared DEVCTL.SESSION and musb_resume() only restores it for host-only
+  ports. After s2idle the PC could not enumerate the phone (error -71), power-cycled its port and
+  gave up (the TCPC then saw VBUS off and the port stayed dead until a replug); a USB device in
+  host mode was lost too. Patch 0012 sets MUSB_PRESERVE_SESSION (the controller stays powered
+  in s2idle): the PC link survives suspend without even re-enumerating. A first attempt redid
+  the role sequence from a dev_pm_ops .complete hook; its device-mode path rebooted the phone.
+- Battery drain (2026-12-23): a locked phone went from 70% to 0 overnight because it never
+  slept. Two switches were off: Omamobile's `omamobile-sleep` toggle (opt-in upstream) and our
+  own setup script, which disabled suspend in systemd (`AllowSuspend=no`, sleep targets masked)
+  from before s2idle was tested. jelly-omamobile-setup.sh now allows suspend with
+  `SuspendState=freeze` (s2idle is all the firmware offers), unmasks sleep/suspend targets and
+  turns the toggle on. omamobile-sleepd refuses sleep while an SSH session is open, by design.
+- Boot loop once auto-sleep was on (each boot ~1 min: lock, screen off, sleep, reset). Cause:
+  the bootloader leaves the TOPRGU watchdog running (31 s). Nobody opens /dev/watchdog, so the
+  watchdog core pings it (WDOG_HW_RUNNING), but not during s2idle, and mtk_wdt_suspend() only
+  stopped an opened watchdog: any sleep past the rest of the 31 s reset the phone (short
+  rtcwake tests usually made it, which hid it). Patch 0013 stops and restarts it across
+  suspend when it runs in hardware too; a 60 s `systemctl suspend` now resumes normally.
+  The reset leaves nothing in pstore (console-ramoops only ever held an older boot).

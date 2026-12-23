@@ -1,0 +1,27 @@
+Subject: usb: musb: mediatek: keep the session across system suspend
+
+musb_suspend() clears DEVCTL.SESSION and musb_resume() only sets it again
+for host-only ports. On this otg port the session was simply gone after
+s2idle: a USB device attached in host mode was lost (and retried at the
+wrong speed), and in device mode the PC could not enumerate the phone
+(error -71), power-cycled the port and gave up. The controller stays
+powered in s2idle, so set MUSB_PRESERVE_SESSION.
+---
+diff -urN a/drivers/usb/musb/mediatek.c b/drivers/usb/musb/mediatek.c
+--- a/drivers/usb/musb/mediatek.c	2026-12-22 22:09:16.870047733 -0300
++++ b/drivers/usb/musb/mediatek.c	2026-12-22 23:23:44.216116137 -0300
+@@ -429,7 +429,13 @@
+ }
+ 
+ static const struct musb_platform_ops mtk_musb_ops = {
+-	.quirks = MUSB_DMA_INVENTRA,
++	/*
++	 * the core clears DEVCTL.SESSION on system suspend and only restarts it
++	 * for host-only ports. the controller stays powered in s2idle, so keep
++	 * the session: otherwise an otg port resumes with no host session (usb
++	 * devices are lost) and no peripheral one (the pc cannot enumerate it).
++	 */
++	.quirks = MUSB_DMA_INVENTRA | MUSB_PRESERVE_SESSION,
+ 	.init = mtk_musb_init,
+ 	.get_toggle = mtk_musb_get_toggle,
+ 	.set_toggle = mtk_musb_set_toggle,

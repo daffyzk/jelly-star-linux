@@ -81,12 +81,15 @@ echo pin > /home/alarm/.config/omamobile/credential
 chown alarm:alarm /home/alarm/.config/omamobile/credential
 
 
-say "no suspend yet; the shell handles the power key"
+say "suspend: s2idle only; the shell handles the power key"
 mkdir -p /etc/systemd/sleep.conf.d /etc/systemd/logind.conf.d
-cat > /etc/systemd/sleep.conf.d/10-jelly-no-suspend.conf <<'EOF'
-# suspend is untested on this port: refuse it until it is
+rm -f /etc/systemd/sleep.conf.d/10-jelly-no-suspend.conf
+cat > /etc/systemd/sleep.conf.d/10-jelly-s2idle.conf <<'EOF'
+# the mt6789 firmware has no system suspend (psci), only s2idle: omamobile-sleepd
+# suspends there once the screen is off behind the lock. no hibernation (no swap).
 [Sleep]
-AllowSuspend=no
+AllowSuspend=yes
+SuspendState=freeze
 AllowHibernation=no
 AllowSuspendThenHibernate=no
 AllowHybridSleep=no
@@ -99,8 +102,8 @@ HandleHibernateKey=ignore
 HandleLidSwitch=ignore
 IdleAction=ignore
 EOF
-systemctl mask --quiet sleep.target suspend.target hibernate.target \
-	hybrid-sleep.target suspend-then-hibernate.target
+systemctl unmask --quiet sleep.target suspend.target
+systemctl mask --quiet hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 
 say "sddm autologin into omarchy's session"
 # omarchy-settings puts omarchy.desktop in /usr/local/share
@@ -186,6 +189,9 @@ t=/home/alarm/.local/state/omarchy/toggles
 mkdir -p /home/alarm/.config/omamobile "$t"
 echo pin > /home/alarm/.config/omamobile/credential
 touch "$t/lock-keypad" "$t/lock-on-start"
+# sleep (s2idle) once the screen is off behind the lock: omamobile ships it off, and
+# without it the phone stays fully awake with the screen off (a night drains the battery)
+touch "$t/omamobile-sleep"
 rm -f "$t/credential-password"
 chown -R alarm:alarm /home/alarm/.config /home/alarm/.local
 # the monitor profile last, so the user setup's own seed does not replace it
