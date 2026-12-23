@@ -11,6 +11,8 @@
 #include <stdio.h>
 
 #define TARGET 0.18	/* mean raw level, centre weighted, before white balance */
+#define CLIP_FREE 0.03	/* clipped share of the frame that does not lower the target */
+#define CLIP_SLOPE 2.5	/* target lowered by this times the clipped share above that */
 #define DGAIN_MAX 4.0	/* most digital gain on top of the sensor's analogue gain */
 
 void jc_ctrl_reset(struct jc_ctrl *a, const struct jc_cam *c)
@@ -22,6 +24,7 @@ void jc_ctrl_reset(struct jc_ctrl *a, const struct jc_cam *c)
 	a->wb[1] = 1.0f;
 	a->wb[2] = 1.6f;
 	a->exposure_dirty = true;
+	a->settled = 0;
 	a->info[0] = 0;
 }
 
@@ -56,7 +59,7 @@ void jc_ctrl_update(struct jc_ctrl *a, const struct jc_cam *c, const uint8_t *st
 	const struct jc_sensor *s = c->s;
 	double ysum = 0, wsum = 0, clip = 0, r = 0, g = 0, b = 0;
 	double gmin = s->gain_factor(s->gain_min), gmax = s->gain_factor(s->gain_max);
-	double total, ratio, mean;
+	double total, ratio, mean, target;
 
 	for (int y = 0; y < JC_STATS_H; y++)
 		for (int x = 0; x < JC_STATS_W; x++) {
@@ -80,12 +83,21 @@ void jc_ctrl_update(struct jc_ctrl *a, const struct jc_cam *c, const uint8_t *st
 	mean = ysum / wsum * a->dgain;
 	clip /= JC_STATS_W * JC_STATS_H;
 
-	/* exposure: move part of the way each step so it does not oscillate */
-	ratio = TARGET * pow(2.0, a->ev) / (mean > 1e-4 ? mean : 1e-4);
-	if (clip > 0.02)
-		ratio = fmin(ratio, 0.85);
-	ratio = clampd(pow(ratio, 0.6), 0.5, 2.0);
-	if (fabs(ratio - 1.0) > 0.04 || a->exposure_dirty) {
+	/*
+	 * exposure. a bright light or window in the frame clips whatever we do:
+	 * as the clipped share grows the target comes down smoothly, at most to
+	 * half. a hard "clipped: darken" rule made a limit cycle (dark until the
+	 * light stopped clipping, then far too dark, then back up, ~5 s period).
+	 * steps go part of the way and are capped, since the sensor applies them a
+	 * few frames late and a big step overshoots.
+	 */
+	target = TARGET * pow(2.0, a->ev);
+	if (clip > CLIP_FREE)
+		target *= clampd(1.0 - CLIP_SLOPE * (clip - CLIP_FREE), 0.5, 1.0);
+	ratio = target / (mean > 1e-4 ? mean : 1e-4);
+	a->settled = fabs(ratio - 1.0) < 0.2 ? a->settled + 1 : 0;
+	ratio = clampd(pow(ratio, 0.4), 0.8, 1.25);
+	if (fabs(ratio - 1.0) > 0.02 || a->exposure_dirty) {
 		total = a->exposure * a->gain * a->dgain * ratio;
 		if (a->shutter > 0)
 			a->exposure = clampd(1.0 / a->shutter / c->line_time, c->exposure_min,

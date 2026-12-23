@@ -173,6 +173,7 @@ struct jc_ctrl {
 	double dgain;		/* digital, in the shaders */
 	float wb[3];
 	bool exposure_dirty;
+	int settled;		/* updates in a row with the exposure near its target */
 	char info[96];
 	/* manual settings, from jc_settings */
 	int wb_mode, iso, shutter;
@@ -196,6 +197,7 @@ struct jc_af {
 	int best_pos, falling;
 	double best, worst, ref;
 	int low_frames;		/* locked: frames in a row well below the locked sharpness */
+	bool hold;		/* exposure still moving: sharpness means little, don't refocus */
 	unsigned since;		/* frames since the last state change */
 };
 

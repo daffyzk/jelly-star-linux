@@ -82,7 +82,9 @@ void jc_af_update(struct jc_af *f, struct jc_cam *c, double v)
 		return;
 
 	if (f->state == JC_AF_LOCKED || f->state == JC_AF_FAILED) {
-		if (f->state == JC_AF_LOCKED && f->since > 10) {
+		if (f->hold)
+			f->low_frames = 0;
+		else if (f->state == JC_AF_LOCKED && f->since > 10) {
 			f->low_frames = v < f->ref * REFOCUS_DROP ? f->low_frames + 1 : 0;
 			if (f->low_frames >= REFOCUS_FRAMES) {
 				f->low_frames = 0;

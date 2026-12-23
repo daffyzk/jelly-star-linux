@@ -72,8 +72,10 @@ static void camera_frame(int index, int64_t ts_us, void *user)
 			jc_ctrl_apply(&a->ctrl, &a->cam);
 	}
 	if (a->cam.focus_max) {
+		/* while exposure moves, sharpness changes with it: no (re)focusing then */
+		a->af.hold = a->ctrl.settled < 4;
 		/* first focus once exposure has settled */
-		if (a->af.state == JC_AF_OFF && a->cam.frames >= 15)
+		if (a->af.state == JC_AF_OFF && a->cam.frames >= 15 && !a->af.hold)
 			jc_af_start(&a->af, &a->cam, NULL);
 		jc_af_update(&a->af, &a->cam, jc_gl_sharpness(&a->gl, &a->cam, index, a->af.roi));
 	}
