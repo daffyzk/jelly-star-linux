@@ -3033,6 +3033,14 @@ static int mtk_vcu_suspend_notifier(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+/* file scope so remove can unregister it: the pm_notifier() macro left a
+ * freed block on the pm chain after rmmod and the next insmod oopsed in
+ * notifier_chain_register() with the chain lock held, hanging every suspend
+ */
+static struct notifier_block mtk_vcu_pm_nb = {
+	.notifier_call = mtk_vcu_suspend_notifier,
+};
+
 static int mtk_vcu_probe(struct platform_device *pdev)
 {
 	struct mtk_vcu *vcu;
@@ -3318,7 +3326,7 @@ static int mtk_vcu_probe(struct platform_device *pdev)
 		vcu->curr_dst_vb[i] = NULL;
 	}
 	vcu->is_entering_suspend = 0;
-	pm_notifier(mtk_vcu_suspend_notifier, 0);
+	register_pm_notifier(&mtk_vcu_pm_nb);
 
 	ret = vcu_alloc_d_ext_mem(vcu, VCU_SHMEM_SIZE);
 	if (ret != 0) {
@@ -3348,6 +3356,7 @@ static int mtk_vcu_probe(struct platform_device *pdev)
 	return 0;
 
 err_after_gce:
+	unregister_pm_notifier(&mtk_vcu_pm_nb);
 	for (i = 0; i < (int)VCU_CODEC_MAX; i++)
 		mutex_destroy(&vcu->gce_cmds_mutex[i]);
 err_device:
@@ -3389,6 +3398,7 @@ static void mtk_vcu_remove(struct platform_device *pdev)
 {
 	struct mtk_vcu *vcu = platform_get_drvdata(pdev);
 
+	unregister_pm_notifier(&mtk_vcu_pm_nb);
 	vcu_free_d_ext_mem(vcu);
 	if (vcu->is_open == true) {
 		vcu->is_open = false;

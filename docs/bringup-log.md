@@ -1105,3 +1105,35 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
   rtcwake tests usually made it, which hid it). Patch 0013 stops and restarts it across
   suspend when it runs in hardware too; a 60 s `systemctl suspend` now resumes normally.
   The reset leaves nothing in pstore (console-ramoops only ever held an older boot).
+
+## Sleep drain investigation (2026-12-24)
+- Overnight 89% -> 0%: the phone did sleep (one 8 h s2idle), so the drain is inside s2idle.
+  Measured with the coulomb counter over timed `rtcwake -m freeze` cycles: ~90-104 mA asleep,
+  ~200 mA awake with the screen off (screen on ~235 mA).
+- Not the cause (each within the counter's resolution): video decoder, GNSS/mnld, Bluetooth,
+  privacy LED / Wi-Fi announce services, Wi-Fi power save, Wi-Fi + Bluetooth rfkill (in sleep).
+- Awake, Wi-Fi + Bluetooth cost ~100 mA (207 -> 108 mA with `rfkill block all`).
+- Vendor video decoder held its power domain (and so disp) on whenever the driver was bound:
+  ~36 mA awake. Now taken per session only (mtk_vcodec_dec_pm.c); decode still verified
+  (150/150 frames). In sleep genpd already switched it off.
+- jelly_vcu registered its pm notifier with the pm_notifier() macro and never removed it: after
+  rmmod + insmod, notifier_chain_register() oopsed with the pm chain lock held and every suspend
+  hung in pm_notifier_call_chain_robust. Fixed (file-scope notifier, unregistered on remove).
+- Do not read /sys/kernel/debug/regulator/regulator_summary: it deadlocks (summary holds the
+  regulator list lock, rt9471's otg get_voltage goes through i2c5 whose vbus-supply needs the
+  same lock), and the stuck tasks then hang shutdown until a 20 s power-key reset.
+- The CPUs reach their deepest state for the whole sleep (one s2idle entry per cycle; timekeeping
+  is suspended, so cpuidle times read ~0). Stock suspend is TF-A's SPM system suspend, entered
+  through the stock tree's `s2idle` idle state (psci 0x1011f01, GPL driver
+  drivers/misc/mediatek/lpm/modules/platform/suspend_v1 in the MT6789 vendor kernel). Patch 0014
+  adds that state: s2idle now enters it (usage 1 per cycle, no rejections) and wakes on the RTC,
+  but the draw is unchanged (~90-100 mA), so the SPM does not do the real suspend yet.
+- Next: find why TF-A/SPM declines the system suspend (resource constraints, SPM wake status
+  registers after resume, the spm irq init smc from lpm_init_spm_irq).
+- jellycam background fix (2026-12-24): the app kept streaming when backgrounded or with the
+  screen off (privacy LED stayed on). It now stops the camera when the toplevel is suspended
+  (Hyprland 0.57 sends xdg_toplevel suspended for windows on other workspaces; GTK 4.24
+  exposes GDK_TOPLEVEL_STATE_SUSPENDED) or when bl_power is non-zero (dpms gives no event,
+  and the frame clock is unreliable), and restarts it when visible again. Recording keeps
+  running and holds a logind sleep block inhibitor. Tested by the user: LED off on switch
+  away and on power key, preview back on return. Recording-while-dark path not yet tested.

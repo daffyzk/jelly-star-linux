@@ -148,13 +148,12 @@ int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
 		mutex_init(&pm->dec_racing_info_mutex);
 	}
 
-	pm_runtime_enable(&pdev->dev);
 	/*
-	 * jelly: keep the vdec power domain on for as long as the driver is bound; clocks are
-	 * still gated per session.
+	 * jelly: the vdec power domain is only on while a session has the clocks on
+	 * (mtk_vcodec_dec_clock_on/off take and drop a runtime pm reference). holding it
+	 * for the whole time the driver was bound cost about 36 mA with the screen off.
 	 */
-	if (pm_runtime_resume_and_get(&pdev->dev))
-		mtk_v4l2_err("jelly: could not power the vdec domain");
+	pm_runtime_enable(&pdev->dev);
 	jelly_mm_bus_init();
 #endif
 
@@ -167,7 +166,6 @@ void mtk_vcodec_release_dec_pm(struct mtk_vcodec_dev *dev)
 	mutex_lock(&dev->dec_dvfs_mutex);
 	mutex_unlock(&dev->dec_dvfs_mutex);
 #endif
-	pm_runtime_put_sync(dev->pm.dev);
 	pm_runtime_disable(dev->pm.dev);
 	if (jelly_mm_bus_clk) {
 		clk_put(jelly_mm_bus_clk);
