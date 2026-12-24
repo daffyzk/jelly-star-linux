@@ -22,9 +22,12 @@ Saving applies the offsets at once; /usr/lib/jelly/jelly-imu-calib loads
 them at boot. Auto-rotate is held while a calibration runs. Leaving without
 saving keeps the old offsets. docs/sensors.md explains both.
 
+A "Fingerprint" section adds and removes fingerprints through fprintd.
+
 A "Sensor test" section checks the results: the ir blaster (a burst to watch
 through another phone's camera), rotation (what iio-sensor-proxy reports, in
-all four corners), and the compass (a needle, tilt compensated).
+all four corners), the compass (a needle, tilt compensated), and the
+fingerprint reader (an enrolled finger is verified through fprintd).
 """
 import glob
 import math
@@ -48,7 +51,9 @@ WAIT_MS = 1000          # after tapping Measure or Start, before the first beep
 SAMPLE_MS = 50
 # a green frame round the screen while it measures
 CSS = b'''
-.measuring-frame { border: 16px solid #2ec27e; }
+.measuring-frame, .frame-green { border: 16px solid #2ec27e; }
+.frame-orange { border: 16px solid #ff7800; }
+.frame-red { border: 16px solid #e01b24; }
 progressbar.passed > trough > progress { background-color: #2ec27e; }
 progressbar.full > trough > progress { background-color: #ffffff; }
 '''
@@ -268,7 +273,7 @@ class Flow(Adw.NavigationPage):
         self.win.sounds.play(name)
 
     def frame(self, on):
-        self.win.frame.set_visible(on)
+        self.win.set_frame_color('green' if on else None)
 
     def take_over(self):
         """Keep the old offsets and zero them, so we see raw values."""
@@ -910,6 +915,1225 @@ class CompassTest(TestPage):
         cr.stroke()
 
 
+# fingerprints
+FINGERS = [
+    ('right-thumb', 'Right thumb'),
+    ('right-index-finger', 'Right index finger'),
+    ('right-middle-finger', 'Right middle finger'),
+    ('right-ring-finger', 'Right ring finger'),
+    ('right-little-finger', 'Right little finger'),
+    ('left-thumb', 'Left thumb'),
+    ('left-index-finger', 'Left index finger'),
+    ('left-middle-finger', 'Left middle finger'),
+    ('left-ring-finger', 'Left ring finger'),
+    ('left-little-finger', 'Left little finger'),
+]
+FINGER_LABELS = dict(FINGERS)
+FP_SERVICE = 'net.reactivated.Fprint'
+FP_MANAGER_PATH = '/net/reactivated/Fprint/Manager'
+FP_MANAGER_IFACE = 'net.reactivated.Fprint.Manager'
+FP_DEVICE_IFACE = 'net.reactivated.Fprint.Device'
+FP_ERRORS = {
+    'NoSuchDevice': 'No fingerprint reader was found.',
+    'PermissionDenied': 'Fingerprint access was not authorized.',
+    'AlreadyInUse': 'The fingerprint reader is being used by another app.',
+    'ClaimDevice': 'The fingerprint reader is not ready.',
+    'NoEnrolledPrints': 'No fingerprints are enrolled.',
+    'InvalidFingername': 'That finger name is not supported.',
+    'PrintsNotDeleted': 'The fingerprint could not be removed.',
+    'PrintsNotDeletedFromDevice':
+        'The fingerprint could not be removed from the reader.',
+    'Internal': 'The fingerprint service had an internal error.',
+}
+ENROLL_RETRY_TEXT = {
+    'enroll-retry-scan': 'Scan not accepted. Touch and hold until it beeps, '
+                         'then lift.',
+    'enroll-swipe-too-short': 'Lift your finger a little more slowly.',
+    'enroll-too-fast': 'Lift your finger a little more slowly.',
+    'enroll-finger-not-centered': 'Cover the sensor with your fingerprint.',
+    'enroll-remove-and-retry': 'Lift your finger, then touch and hold again.',
+}
+ENROLL_FATAL_TEXT = {
+    'enroll-data-full': 'The fingerprint storage is full.',
+    'enroll-duplicate': 'That fingerprint is already enrolled.',
+    'enroll-disconnected': 'The fingerprint reader was disconnected.',
+    'enroll-unknown-error': 'The fingerprint reader reported an error.',
+    'enroll-failed': 'The fingerprint was not added.',
+}
+VERIFY_RETRY_TEXT = {
+    'verify-retry-scan': 'Scan not accepted. Touch and lift again.',
+    'verify-swipe-too-short': 'Lift your finger a little more slowly.',
+    'verify-finger-not-centered': 'Cover the sensor with your fingerprint.',
+    'verify-remove-and-retry': 'Lift your finger, then touch again.',
+    'verify-too-fast': 'Lift your finger a little more slowly.',
+}
+VERIFY_FATAL_TEXT = {
+    'verify-no-match': 'That finger did not match an enrolled fingerprint.',
+    'verify-disconnected': 'The fingerprint reader was disconnected.',
+    'verify-unknown-error': 'The fingerprint reader reported an error.',
+}
+
+
+def finger_label(name):
+    return FINGER_LABELS.get(name, name.replace('-', ' ').capitalize())
+
+
+def _fprint_error_name(err):
+    if isinstance(err, GLib.Error):
+        try:
+            if Gio.DBusError.is_remote_error(err):
+                n = Gio.DBusError.get_remote_error(err)
+                if n:
+                    return n.rsplit('.', 1)[-1]
+        except Exception:
+            pass
+    msg = str(err)
+    marker = 'Fprint.Error.'
+    i = msg.find(marker)
+    if i >= 0:
+        rest = msg[i + len(marker):]
+        for sep in (':', ' ', ')', '\n'):
+            j = rest.find(sep)
+            if j >= 0:
+                rest = rest[:j]
+        return rest
+    return ''
+
+
+def fprint_error_text(err):
+    if err is None:
+        return 'Unknown error.'
+    name = _fprint_error_name(err)
+    return FP_ERRORS.get(name, str(err))
+
+
+def write_sample_request(n):
+    """Tell the SW8233 driver how many samples to collect (10..20)."""
+    path = '/var/lib/jelly/fp-samples'
+    try:
+        with open(path, 'w') as f:
+            f.write(str(int(n)))
+        os.chmod(path, 0o644)
+    except OSError:
+        pass
+
+
+class Fprintd:
+    """Tiny async client for the fprintd system D-Bus service."""
+
+    def __init__(self):
+        self.bus = None
+        self.bus_error = ''
+        try:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        except GLib.Error as e:
+            self.bus_error = str(e)
+        self.device = None
+        self.name = 'Fingerprint reader'
+        self.stages = -1
+        self.claimed = False
+        self.sub_id = 0
+        self.signal_cb = None
+        self.finger_cb = None
+        self.finger_present = False
+        self.finger_needed = False
+        self._device_cb = None
+
+    def _call(self, path, iface, method, params, reply_type, cb,
+              flags=None, timeout=120000):
+        if self.bus is None:
+            cb(None, RuntimeError(self.bus_error or 'No system bus'))
+            return
+        if flags is None:
+            flags = Gio.DBusCallFlags.ALLOW_INTERACTIVE_AUTHORIZATION
+
+        def done(conn, res, _):
+            try:
+                ret = conn.call_finish(res)
+            except GLib.Error as e:
+                cb(None, e)
+            else:
+                cb(ret, None)
+
+        self.bus.call(FP_SERVICE, path, iface, method, params, reply_type,
+                      flags, timeout, None, done, None)
+
+    def ensure_device(self, cb):
+        if self.device is not None:
+            cb(True, None)
+            return
+        self._device_cb = cb
+        self._call(FP_MANAGER_PATH, FP_MANAGER_IFACE, 'GetDefaultDevice',
+                   None, GLib.VariantType('(o)'), self._got_device,
+                   flags=Gio.DBusCallFlags.NONE, timeout=15000)
+
+    def _got_device(self, ret, err):
+        cb = self._device_cb
+        self._device_cb = None
+        if err:
+            if cb:
+                cb(False, err)
+            return
+        try:
+            self.device = ret.unpack()[0]
+        except Exception as e:
+            if cb:
+                cb(False, e)
+            return
+        if self.signal_cb is not None and not self.sub_id:
+            self.sub_id = self.bus.signal_subscribe(
+                FP_SERVICE, None, None, self.device, None,
+                Gio.DBusSignalFlags.NONE, self._on_signal, None)
+        if cb:
+            cb(True, None)
+
+    def _on_signal(self, _conn, _sender, _path, _iface, name, params, _data):
+        if name == 'PropertiesChanged':
+            try:
+                iface, changed, _invalid = params.unpack()
+                if iface == FP_DEVICE_IFACE:
+                    for key, attr in (('finger-present', 'finger_present'),
+                                      ('finger-needed', 'finger_needed')):
+                        if key in changed:
+                            val = changed[key]
+                            if isinstance(val, GLib.Variant):
+                                val = val.unpack()
+                            setattr(self, attr, bool(val))
+                    if self.finger_cb is not None:
+                        self.finger_cb(self.finger_present,
+                                       self.finger_needed)
+            except Exception:
+                pass
+        if self.signal_cb is not None:
+            self.signal_cb(name, params)
+
+    def close(self):
+        if self.sub_id and self.bus is not None:
+            self.bus.signal_unsubscribe(self.sub_id)
+        self.sub_id = 0
+        self.signal_cb = None
+        self.finger_cb = None
+
+    def load_props(self, cb):
+        if self.device is None:
+            cb()
+            return
+
+        def got(ret, err):
+            if not err and ret is not None:
+                try:
+                    props = ret.unpack()[0]
+                    for key, val in props.items():
+                        if isinstance(val, GLib.Variant):
+                            val = val.unpack()
+                        if key == 'name' and isinstance(val, str):
+                            self.name = val
+                        elif key == 'num-enroll-stages' and isinstance(val, int):
+                            self.stages = val
+                        elif key == 'finger-present':
+                            self.finger_present = bool(val)
+                        elif key == 'finger-needed':
+                            self.finger_needed = bool(val)
+                except Exception:
+                    pass
+            cb()
+
+        self._call(self.device, 'org.freedesktop.DBus.Properties', 'GetAll',
+                   GLib.Variant('(s)', (FP_DEVICE_IFACE,)),
+                   GLib.VariantType('(a{sv})'), got,
+                   flags=Gio.DBusCallFlags.NONE, timeout=5000)
+
+    def list_enrolled(self, cb):
+        def ready(ok, err):
+            if not ok:
+                cb(None, err)
+                return
+
+            def got(ret, err2):
+                if err2:
+                    if _fprint_error_name(err2) == 'NoEnrolledPrints':
+                        cb([], None)
+                    else:
+                        cb(None, err2)
+                    return
+                try:
+                    fingers = list(ret.unpack()[0])
+                except Exception as e:
+                    cb(None, e)
+                    return
+                cb(fingers, None)
+
+            self._call(self.device, FP_DEVICE_IFACE, 'ListEnrolledFingers',
+                       GLib.Variant('(s)', ('',)),
+                       GLib.VariantType('(as)'), got)
+
+        self.ensure_device(ready)
+
+    def claim(self, cb):
+        if self.claimed:
+            cb(True, None)
+            return
+
+        def ready(ok, err):
+            if not ok:
+                cb(False, err)
+                return
+
+            def got(ret, err2):
+                if err2:
+                    cb(False, err2)
+                    return
+                self.claimed = True
+                cb(True, None)
+
+            self._call(self.device, FP_DEVICE_IFACE, 'Claim',
+                       GLib.Variant('(s)', ('',)), None, got)
+
+        self.ensure_device(ready)
+
+    def release(self, cb=None):
+        if cb is None:
+            cb = lambda *_: None
+        if not self.claimed or self.device is None:
+            self.claimed = False
+            cb(True, None)
+            return
+
+        def got(ret, err):
+            self.claimed = False
+            cb(True, None)
+
+        self._call(self.device, FP_DEVICE_IFACE, 'Release', None, None, got,
+                   flags=Gio.DBusCallFlags.NONE, timeout=10000)
+
+    def enroll_start(self, finger, cb):
+        def got(ret, err):
+            cb(err is None, err)
+
+        self._call(self.device, FP_DEVICE_IFACE, 'EnrollStart',
+                   GLib.Variant('(s)', (finger,)), None, got)
+
+    def enroll_stop(self, cb=None):
+        if cb is None:
+            cb = lambda *_: None
+        if not self.claimed or self.device is None:
+            cb(False, None)
+            return
+
+        def got(ret, err):
+            cb(err is None, err)
+
+        self._call(self.device, FP_DEVICE_IFACE, 'EnrollStop', None, None,
+                   got, flags=Gio.DBusCallFlags.NONE, timeout=10000)
+
+    def delete_finger(self, finger, cb):
+        def got(ret, err):
+            cb(err is None, err)
+
+        self._call(self.device, FP_DEVICE_IFACE, 'DeleteEnrolledFinger',
+                   GLib.Variant('(s)', (finger,)), None, got)
+
+    def verify_start(self, finger, cb):
+        def got(ret, err):
+            cb(err is None, err)
+
+        self._call(self.device, FP_DEVICE_IFACE, 'VerifyStart',
+                   GLib.Variant('(s)', (finger,)), None, got)
+
+    def verify_stop(self, cb=None):
+        if cb is None:
+            cb = lambda *_: None
+        if not self.claimed or self.device is None:
+            cb(False, None)
+            return
+
+        def got(ret, err):
+            cb(err is None, err)
+
+        self._call(self.device, FP_DEVICE_IFACE, 'VerifyStop', None, None,
+                   got, flags=Gio.DBusCallFlags.NONE, timeout=10000)
+
+
+class FingerprintPage(Adw.NavigationPage):
+    """List enrolled fingerprints and remove them."""
+
+    def __init__(self, win):
+        super().__init__(title='Fingerprints')
+        self.win = win
+        self.fp = None
+        self.alive = False
+        self.busy = False
+        self.gen = 0
+        self.enrolled = []
+        self.rows = []
+
+        self.view = Adw.ToolbarView()
+        self.view.add_top_bar(Adw.HeaderBar())
+        self.set_child(self.view)
+
+        self.stack = Gtk.Stack()
+        self.view.set_content(self.stack)
+
+        self.loading = Adw.StatusPage(
+            icon_name='auth-fingerprint-symbolic', title='Fingerprints',
+            description='Checking the fingerprint reader…')
+        self.spinner = Gtk.Spinner()
+        self.loading.set_child(self.spinner)
+        self.stack.add_named(self.loading, 'loading')
+
+        self.prefs = Adw.PreferencesPage()
+        self.group = Adw.PreferencesGroup(
+            title='Enrolled fingerprints',
+            description='Fingerprints can unlock the phone and authorize sudo.')
+        self.prefs.add(self.group)
+        add_group = Adw.PreferencesGroup()
+        self.add_row = Adw.ActionRow(
+            title='Add fingerprint',
+            subtitle='Choose a finger and 10–20 scan samples.',
+            activatable=True)
+        self.add_row.add_prefix(Gtk.Image.new_from_icon_name('list-add-symbolic'))
+        self.add_row.add_suffix(Gtk.Image.new_from_icon_name('go-next-symbolic'))
+        self.add_row.connect('activated', lambda *_: self.open_add())
+        add_group.add(self.add_row)
+        self.prefs.add(add_group)
+        self.stack.add_named(self.prefs, 'prefs')
+
+        self.error_page = Adw.StatusPage(
+            icon_name='dialog-warning-symbolic', title='Fingerprint unavailable')
+        errbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                         halign=Gtk.Align.CENTER)
+        self.retry = Gtk.Button(label='Try again')
+        self.retry.add_css_class('pill')
+        self.retry.add_css_class('suggested-action')
+        self.retry.connect('clicked', lambda *_: self.refresh())
+        errbox.append(self.retry)
+        self.error_page.set_child(errbox)
+        self.stack.add_named(self.error_page, 'error')
+
+        self.connect('shown', lambda *_: self.refresh())
+        self.connect('hidden', lambda *_: self.leave())
+
+    def leave(self):
+        self.alive = False
+        self.gen += 1
+        if self.fp is not None and not self.busy:
+            self.fp.close()
+            self.fp = None
+
+    def refresh(self):
+        self.alive = True
+        self.busy = False
+        self.gen += 1
+        gen = self.gen
+        if self.fp is not None:
+            self.fp.close()
+        self.loading.set_title('Fingerprints')
+        self.loading.set_description('Checking the fingerprint reader…')
+        self.spinner.set_visible(True)
+        self.spinner.start()
+        self.stack.set_visible_child_name('loading')
+        self.fp = Fprintd()
+        self.fp.ensure_device(
+            lambda ok, err: self.on_device(gen, ok, err))
+
+    def on_device(self, gen, ok, err):
+        if not self.alive or gen != self.gen:
+            return
+        if not ok:
+            self.show_error(fprint_error_text(err))
+            return
+        self.fp.list_enrolled(
+            lambda fingers, err2: self.on_listed(gen, fingers, err2))
+
+    def on_listed(self, gen, fingers, err):
+        if not self.alive or gen != self.gen:
+            return
+        if err:
+            self.show_error(fprint_error_text(err))
+            return
+        self.enrolled = fingers
+        self.populate(fingers)
+        self.spinner.stop()
+        self.stack.set_visible_child_name('prefs')
+
+    def show_error(self, text, title='Fingerprint unavailable'):
+        self.spinner.stop()
+        self.error_page.set_title(title)
+        self.error_page.set_description(text)
+        self.stack.set_visible_child_name('error')
+
+    def populate(self, fingers):
+        for row in self.rows:
+            self.group.remove(row)
+        self.rows = []
+        if not fingers:
+            row = Adw.ActionRow(
+                title='No fingerprints enrolled',
+                subtitle='Add one to unlock the phone with your finger.',
+                activatable=False)
+            row.add_prefix(Gtk.Image.new_from_icon_name('auth-fingerprint-symbolic'))
+            self.group.add(row)
+            self.rows.append(row)
+            return
+        for finger in fingers:
+            label = finger_label(finger)
+            row = Adw.ActionRow(title=label, subtitle='Can unlock the phone',
+                                activatable=False)
+            row.add_prefix(Gtk.Image.new_from_icon_name('auth-fingerprint-symbolic'))
+            button = Gtk.Button.new_from_icon_name('user-trash-symbolic')
+            button.set_valign(Gtk.Align.CENTER)
+            button.add_css_class('flat')
+            button.set_tooltip_text(f'Remove {label.lower()}')
+            button.connect('clicked',
+                           lambda _b, f=finger, l=label: self.ask_delete(f, l))
+            row.add_suffix(button)
+            self.group.add(row)
+            self.rows.append(row)
+
+    def open_add(self):
+        self.win.nav.push(AddFingerPicker(self.win, list(self.enrolled)))
+
+    def ask_delete(self, finger, label):
+        dialog = Adw.AlertDialog(
+            heading='Remove fingerprint?',
+            body=f'{label} will no longer unlock the phone.')
+        dialog.add_response('cancel', 'Cancel')
+        dialog.add_response('remove', 'Remove')
+        dialog.set_response_appearance('remove',
+                                       Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response('cancel')
+        dialog.set_close_response('cancel')
+        dialog.connect('response', self.on_delete_response, finger, label)
+        dialog.present(self)
+
+    def on_delete_response(self, _dialog, response, finger, label):
+        if response == 'remove':
+            self.do_delete(finger, label)
+
+    def do_delete(self, finger, label):
+        if self.busy:
+            return
+        self.busy = True
+        gen = self.gen
+        self.loading.set_title('Removing fingerprint')
+        self.loading.set_description(f'Removing {label.lower()}…')
+        self.spinner.set_visible(True)
+        self.spinner.start()
+        self.stack.set_visible_child_name('loading')
+
+        def claimed(ok, err):
+            if not ok:
+                self.busy = False
+                if self.alive and gen == self.gen:
+                    self.show_error(fprint_error_text(err),
+                                    title='Could not remove fingerprint')
+                return
+            if not self.alive or gen != self.gen:
+                self.fp.release(lambda *_: self.close_when_idle())
+                return
+            self.fp.delete_finger(
+                finger, lambda ok2, err2: self.on_deleted(gen, ok2, err2))
+
+        self.fp.claim(claimed)
+
+    def on_deleted(self, gen, ok, err):
+        def released(*_):
+            self.busy = False
+            if not self.alive or gen != self.gen:
+                self.close_when_idle()
+                return
+            if ok:
+                self.win.sounds.play('done')
+                self.refresh()
+            else:
+                self.show_error(fprint_error_text(err),
+                                title='Could not remove fingerprint')
+
+        self.fp.release(released)
+
+    def close_when_idle(self):
+        if self.fp is not None:
+            self.fp.close()
+            self.fp = None
+
+
+class AddFingerPicker(Adw.NavigationPage):
+    """Choose which finger to enroll."""
+
+    def __init__(self, win, enrolled):
+        super().__init__(title='Add fingerprint')
+        self.win = win
+        enrolled = set(enrolled)
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        page = Adw.PreferencesPage()
+        samples_group = Adw.PreferencesGroup(
+            title='Samples',
+            description='10 is the default; more samples up to 20 add '
+                        'fingerprint coverage.')
+        srow = Adw.ActionRow(title='Scan samples')
+        self.samples_spin = Gtk.SpinButton.new_with_range(10, 20, 1)
+        self.samples_spin.set_value(10)
+        self.samples_spin.set_valign(Gtk.Align.CENTER)
+        self.samples_spin.connect(
+            'value-changed',
+            lambda s: srow.set_subtitle(
+                f'{int(s.get_value())} samples will be collected'))
+        srow.set_subtitle('10 samples will be collected')
+        srow.add_suffix(self.samples_spin)
+        samples_group.add(srow)
+        page.add(samples_group)
+        desc = 'Which finger will you use on the sensor?'
+        if len(enrolled) >= len(FINGERS):
+            desc = ('All ten fingers are already enrolled. Remove one first to '
+                    'enroll it again.')
+        group = Adw.PreferencesGroup(title='Choose a finger', description=desc)
+        for name, label in FINGERS:
+            already = name in enrolled
+            row = Adw.ActionRow(title=label, activatable=not already)
+            row.add_prefix(Gtk.Image.new_from_icon_name('auth-fingerprint-symbolic'))
+            if already:
+                row.set_subtitle('Already enrolled')
+            else:
+                row.set_subtitle('Touch and lift when prompted')
+                row.add_suffix(Gtk.Image.new_from_icon_name('go-next-symbolic'))
+                row.connect(
+                    'activated',
+                    lambda _r, n=name, l=label:
+                    self.win.nav.push(EnrollPage(
+                        self.win, n, l, int(self.samples_spin.get_value()))))
+            group.add(row)
+        page.add(group)
+        view.set_content(page)
+        self.set_child(view)
+
+
+class EnrollPage(Adw.NavigationPage):
+    """Run one enrollment and show its progress."""
+
+    def __init__(self, win, finger, label, samples=10):
+        super().__init__(title=label)
+        self.win = win
+        self.finger = finger
+        self.label = label
+        self.target_samples = max(10, min(20, int(samples)))
+        self.fp = None
+        self.state = 'idle'
+        self.leaving = False
+        self.cleaning = False
+        self.claim_inflight = False
+        self.after_cleanup = []
+        self.initial_seen = False
+        self.accepted = 0
+        self.total = self.target_samples
+        self.color_timer = 0
+        self.finger_timer = 0
+        self.last_finger = None
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        self.page = Adw.StatusPage(icon_name='auth-fingerprint-symbolic',
+                                   title='Add fingerprint')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      halign=Gtk.Align.CENTER)
+        self.extra = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                             halign=Gtk.Align.CENTER)
+        self.spinner = Gtk.Spinner()
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_size_request(240, -1)
+        self.progress.set_visible(False)
+        self.accepted_label = Gtk.Label()
+        self.accepted_label.add_css_class('dim-label')
+        self.accepted_label.set_visible(False)
+        self.button = Gtk.Button(label='Done')
+        self.button.add_css_class('pill')
+        self.button.add_css_class('suggested-action')
+        self.button.set_visible(False)
+        self.button.connect('clicked', lambda *_: self.on_button())
+        self.second = Gtk.Button(label='Choose another finger')
+        self.second.add_css_class('pill')
+        self.second.set_visible(False)
+        self.second.connect('clicked', lambda *_: self.win.nav.pop())
+        self.extra.append(self.spinner)
+        self.extra.append(self.progress)
+        self.extra.append(self.accepted_label)
+        box.append(self.extra)
+        box.append(self.button)
+        box.append(self.second)
+        self.page.set_child(box)
+        view.set_content(self.page)
+        self.set_child(view)
+        self.connect('shown', lambda *_: self.start())
+        self.connect('hidden', lambda *_: self.leave())
+
+    def cancel_color_timer(self):
+        if self.color_timer:
+            GLib.source_remove(self.color_timer)
+            self.color_timer = 0
+
+    def set_border(self, color):
+        if not self.leaving:
+            self.win.set_frame_color(color)
+
+    def flash_then_orange(self, color):
+        self.cancel_color_timer()
+        self.set_border(color)
+        self.color_timer = GLib.timeout_add(400, self._orange_after_flash)
+
+    def _orange_after_flash(self):
+        self.color_timer = 0
+        if not self.leaving and self.state == 'enrolling':
+            self.win.set_frame_color('orange')
+        return False
+
+    def stop_finger_poll(self):
+        if self.finger_timer:
+            GLib.source_remove(self.finger_timer)
+            self.finger_timer = 0
+
+    def start_finger_poll(self):
+        self.stop_finger_poll()
+        self.last_finger = None
+        self.finger_timer = GLib.timeout_add(120, self.poll_finger)
+
+    def poll_finger(self):
+        if self.leaving or self.state != 'enrolling' or self.fp is None:
+            self.finger_timer = 0
+            return False
+        self.fp.load_props(self.update_finger)
+        return True
+
+    def update_finger(self):
+        if self.leaving or self.state != 'enrolling' or self.fp is None:
+            return
+        cur = (self.fp.finger_present, self.fp.finger_needed)
+        if cur != self.last_finger:
+            self.last_finger = cur
+            self.on_finger(*cur)
+
+    def on_finger(self, present, needed):
+        if self.leaving or self.state != 'enrolling':
+            return
+        if present:
+            self.cancel_color_timer()
+            self.set_border(None)
+            self.page.set_title('Scanning…')
+            self.page.set_description(
+                'Hold your finger still until you hear a beep.')
+        elif needed:
+            self.cancel_color_timer()
+            self.set_border(None)
+            self.page.set_title('Touch the sensor')
+            self.page.set_description(
+                f'Ready. Place your {self.label.lower()} on the sensor and hold '
+                'it there until you hear a beep, then lift.')
+
+    def start(self):
+        if self.state != 'idle' or self.leaving:
+            return
+        self.state = 'connecting'
+        self.claim_inflight = False
+        self.cancel_color_timer()
+        self.stop_finger_poll()
+        self.set_border(None)
+        self.initial_seen = False
+        self.accepted = 0
+        self.total = self.target_samples
+        self.page.set_icon_name('auth-fingerprint-symbolic')
+        self.page.set_title('Add fingerprint')
+        self.page.set_description('Connecting to the fingerprint reader…')
+        self.spinner.set_visible(True)
+        self.spinner.start()
+        self.progress.set_visible(False)
+        self.accepted_label.set_visible(False)
+        self.button.set_visible(False)
+        self.second.set_visible(False)
+        self.fp = Fprintd()
+        self.fp.signal_cb = self.on_signal
+        self.fp.finger_cb = self.on_finger
+        self.fp.ensure_device(self.on_device)
+
+    def on_device(self, ok, err):
+        if self.leaving:
+            return
+        if not ok:
+            self.fail('Fingerprint unavailable', fprint_error_text(err))
+            return
+        self.claim_inflight = True
+        self.fp.claim(self.on_claimed)
+
+    def on_claimed(self, ok, err):
+        self.claim_inflight = False
+        if self.leaving:
+            if ok:
+                self.fp.claimed = True
+                self.cleanup()
+            else:
+                self.cleanup()
+            return
+        if not ok:
+            self.fail('Could not start', fprint_error_text(err))
+            return
+        self.fp.claimed = True
+        self.state = 'claiming'
+        self.fp.load_props(self.on_props)
+
+    def on_props(self):
+        if self.leaving:
+            self.cleanup()
+            return
+        self.total = self.target_samples
+        self.accepted = 0
+        self.progress.set_fraction(0)
+        self.accepted_label.set_label('Coverage 0%')
+        self.page.set_title('Get ready')
+        self.page.set_description('Preparing the fingerprint sensor…')
+        self.spinner.stop()
+        self.spinner.set_visible(False)
+        self.progress.set_visible(True)
+        self.accepted_label.set_visible(True)
+        self.state = 'enrolling'
+        self.set_border(None)
+        write_sample_request(self.total)
+        self.start_finger_poll()
+        self.fp.enroll_start(self.finger, self.on_enroll_started)
+
+    def on_enroll_started(self, ok, err):
+        if self.leaving:
+            self.cleanup()
+            return
+        if not ok:
+            self.fail('Could not start', fprint_error_text(err))
+
+    def on_signal(self, name, params):
+        if name != 'EnrollStatus' or self.leaving or self.state != 'enrolling':
+            return
+        try:
+            result, done = params.unpack()
+        except Exception:
+            return
+        if result == 'enroll-stage-passed' and not done:
+            if not self.initial_seen:
+                self.initial_seen = True
+                self.spinner.stop()
+                self.spinner.set_visible(False)
+                self.cancel_color_timer()
+                self.set_border(None)
+                self.page.set_title('Touch the sensor')
+                self.page.set_description(
+                    f'Ready. Place your {self.label.lower()} on the sensor and '
+                    'hold it there until you hear a beep, then lift.')
+                self.win.sounds.play('tick')
+            else:
+                self.accepted = min(self.total, self.accepted + 1)
+                pct = int(round(100 * self.accepted / self.total))
+                self.progress.set_fraction(self.accepted / self.total)
+                self.accepted_label.set_label(f'Coverage {pct}%')
+                self.page.set_title('Scan accepted')
+                if self.accepted >= self.total:
+                    self.page.set_description(
+                        'Coverage complete. Finishing…')
+                else:
+                    self.page.set_description(
+                        f'Accepted {self.accepted} of {self.total}. Lift your '
+                        'finger.')
+                self.flash_then_orange('green')
+                self.win.sounds.play('done')
+            return
+        if not done and result in ENROLL_RETRY_TEXT:
+            self.spinner.stop()
+            self.spinner.set_visible(False)
+            self.page.set_title('Try again')
+            self.page.set_description(ENROLL_RETRY_TEXT[result])
+            self.flash_then_orange('red')
+            self.win.sounds.play('error')
+            return
+        if done and result == 'enroll-completed':
+            self.on_completed()
+            return
+        self.fail('That did not work',
+                  ENROLL_FATAL_TEXT.get(result, 'The fingerprint was not added.'))
+
+    def on_completed(self):
+        self.state = 'done'
+        self.stop_finger_poll()
+        self.accepted = self.total
+        self.cancel_color_timer()
+        self.set_border('green')
+        self.progress.set_fraction(1)
+        self.accepted_label.set_label('Coverage 100%')
+        self.spinner.stop()
+        self.spinner.set_visible(False)
+        self.progress.set_visible(False)
+        self.accepted_label.set_visible(False)
+        self.page.set_icon_name('object-select-symbolic')
+        self.page.set_title('Fingerprint added')
+        self.page.set_description(
+            f'Your {self.label.lower()} can now unlock the phone. '
+            f'{self.total} samples collected.')
+        self.button.set_label('Done')
+        self.button.set_sensitive(True)
+        self.button.set_visible(True)
+        self.second.set_visible(False)
+        self.win.sounds.play('finished')
+        self.cleanup()
+
+    def fail(self, title, text):
+        self.state = 'failed'
+        self.stop_finger_poll()
+        self.cancel_color_timer()
+        self.set_border('red')
+        self.spinner.stop()
+        self.spinner.set_visible(False)
+        self.progress.set_visible(False)
+        self.accepted_label.set_visible(False)
+        self.page.set_icon_name('dialog-warning-symbolic')
+        self.page.set_title(title)
+        self.page.set_description(text)
+        self.button.set_label('Try again')
+        self.second.set_label('Choose another finger')
+        self.button.set_visible(False)
+        self.second.set_visible(False)
+        self.win.sounds.play('error')
+        self.cleanup(self.show_failure_buttons)
+
+    def show_failure_buttons(self):
+        if self.leaving:
+            return
+        self.button.set_sensitive(True)
+        self.button.set_visible(True)
+        self.second.set_sensitive(True)
+        self.second.set_visible(True)
+
+    def on_button(self):
+        if self.state == 'done':
+            self.win.nav.pop()
+        elif self.state == 'failed':
+            self.state = 'idle'
+            self.start()
+
+    def cleanup(self, cb=None):
+        if cb is not None:
+            self.after_cleanup.append(cb)
+        if self.cleaning:
+            return
+        self.cleaning = True
+
+        def done():
+            self.cleaning = False
+            self.claim_inflight = False
+            if self.fp is not None:
+                self.fp.close()
+                self.fp = None
+            self.claimed = False
+            callbacks = self.after_cleanup
+            self.after_cleanup = []
+            for f in callbacks:
+                f()
+
+        if self.fp is None or not self.fp.claimed:
+            done()
+            return
+
+        def stopped(*_):
+            if self.fp is not None:
+                self.fp.release(lambda *_: done())
+            else:
+                done()
+
+        self.fp.enroll_stop(stopped)
+
+    def leave(self):
+        self.leaving = True
+        self.stop_finger_poll()
+        self.cancel_color_timer()
+        self.win.set_frame_color(None)
+        if self.cleaning:
+            return
+        if self.fp is not None and self.fp.claimed:
+            self.cleanup()
+        elif not self.claim_inflight and self.fp is not None:
+            self.fp.close()
+            self.fp = None
+
+
+class FingerprintTest(Adw.NavigationPage):
+    """Verify an enrolled fingerprint."""
+
+    def __init__(self, win):
+        super().__init__(title='Fingerprint')
+        self.win = win
+        self.fp = None
+        self.state = 'idle'
+        self.leaving = False
+        self.cleaning = False
+        self.claim_inflight = False
+        self.after_cleanup = []
+        self.selected = None
+        self.color_timer = 0
+        self.finger_timer = 0
+        self.last_finger = None
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        self.page = Adw.StatusPage(icon_name='auth-fingerprint-symbolic',
+                                   title='Test fingerprint')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      halign=Gtk.Align.CENTER)
+        self.button = Gtk.Button(label='Test again')
+        self.button.add_css_class('pill')
+        self.button.add_css_class('suggested-action')
+        self.button.set_visible(False)
+        self.button.connect('clicked', lambda *_: self.restart())
+        box.append(self.button)
+        self.page.set_child(box)
+        view.set_content(self.page)
+        self.set_child(view)
+        self.connect('shown', lambda *_: self.start())
+        self.connect('hidden', lambda *_: self.leave())
+
+    def cancel_color_timer(self):
+        if self.color_timer:
+            GLib.source_remove(self.color_timer)
+            self.color_timer = 0
+
+    def set_border(self, color):
+        if not self.leaving:
+            self.win.set_frame_color(color)
+
+    def flash_then_orange(self, color):
+        self.cancel_color_timer()
+        self.set_border(color)
+        self.color_timer = GLib.timeout_add(400, self._orange_after_flash)
+
+    def _orange_after_flash(self):
+        self.color_timer = 0
+        if not self.leaving and self.state == 'verifying':
+            self.win.set_frame_color('orange')
+        return False
+
+    def stop_finger_poll(self):
+        if self.finger_timer:
+            GLib.source_remove(self.finger_timer)
+            self.finger_timer = 0
+
+    def start_finger_poll(self):
+        self.stop_finger_poll()
+        self.last_finger = None
+        self.finger_timer = GLib.timeout_add(120, self.poll_finger)
+
+    def poll_finger(self):
+        if self.leaving or self.state != 'verifying' or self.fp is None:
+            self.finger_timer = 0
+            return False
+        self.fp.load_props(self.update_finger)
+        return True
+
+    def update_finger(self):
+        if self.leaving or self.state != 'verifying' or self.fp is None:
+            return
+        cur = (self.fp.finger_present, self.fp.finger_needed)
+        if cur != self.last_finger:
+            self.last_finger = cur
+            self.on_finger(*cur)
+
+    def on_finger(self, present, needed):
+        if self.leaving or self.state != 'verifying':
+            return
+        if present:
+            self.cancel_color_timer()
+            self.set_border(None)
+            self.page.set_title('Scanning…')
+            self.page.set_description(
+                'Hold your finger still until you hear a beep.')
+        elif needed:
+            self.cancel_color_timer()
+            self.set_border(None)
+            self.page.set_title('Touch the sensor')
+            if self.selected and self.selected != 'any':
+                who = finger_label(self.selected).lower()
+            else:
+                who = 'enrolled finger'
+            self.page.set_description(
+                f'Ready. Touch the sensor with your {who} and hold it there '
+                'until it beeps, then lift.')
+
+    def start(self):
+        if self.state != 'idle' or self.leaving:
+            return
+        self.state = 'connecting'
+        self.claim_inflight = False
+        self.cancel_color_timer()
+        self.stop_finger_poll()
+        self.set_border(None)
+        self.selected = None
+        self.button.set_visible(False)
+        self.button.set_sensitive(True)
+        self.page.set_icon_name('auth-fingerprint-symbolic')
+        self.page.set_title('Test fingerprint')
+        self.page.set_description('Connecting to the fingerprint reader…')
+        self.fp = Fprintd()
+        self.fp.signal_cb = self.on_signal
+        self.fp.finger_cb = self.on_finger
+        self.fp.ensure_device(self.on_device)
+
+    def restart(self):
+        if self.cleaning or self.leaving:
+            return
+        self.state = 'idle'
+        self.start()
+
+    def on_device(self, ok, err):
+        if self.leaving:
+            return
+        if not ok:
+            self.fail('Fingerprint unavailable', fprint_error_text(err))
+            return
+        self.claim_inflight = True
+        self.fp.claim(self.on_claimed)
+
+    def on_claimed(self, ok, err):
+        self.claim_inflight = False
+        if self.leaving:
+            self.cleanup()
+            return
+        if not ok:
+            self.fail('Could not start', fprint_error_text(err))
+            return
+        self.fp.claimed = True
+        self.state = 'verifying'
+        self.set_border(None)
+        self.page.set_icon_name('auth-fingerprint-symbolic')
+        self.page.set_title('Touch the sensor')
+        self.page.set_description(
+            'Touch the sensor with an enrolled finger and hold it there until '
+            'it beeps, then lift.')
+        self.start_finger_poll()
+        self.fp.verify_start('any', self.on_verify_started)
+
+    def on_verify_started(self, ok, err):
+        if self.leaving:
+            self.cleanup()
+            return
+        if not ok:
+            self.fail('Could not start', fprint_error_text(err))
+
+    def on_signal(self, name, params):
+        if self.leaving or self.state != 'verifying':
+            return
+        if name == 'VerifyFingerSelected':
+            try:
+                self.selected = params.unpack()[0]
+            except Exception:
+                return
+            if self.selected and self.selected != 'any':
+                self.page.set_description(
+                    f'Verifying {finger_label(self.selected).lower()}. Touch '
+                    'the sensor and hold it there until it beeps, then lift.')
+            return
+        if name != 'VerifyStatus':
+            return
+        try:
+            result, done = params.unpack()
+        except Exception:
+            return
+        if result == 'verify-match':
+            self.finish('match')
+            return
+        if done and result == 'verify-no-match':
+            self.finish('no-match')
+            return
+        if not done and result in VERIFY_RETRY_TEXT:
+            self.page.set_title('Try again')
+            self.page.set_description(VERIFY_RETRY_TEXT[result])
+            self.flash_then_orange('red')
+            self.win.sounds.play('error')
+            return
+        self.fail('That did not work',
+                  VERIFY_FATAL_TEXT.get(result, 'Verification failed.'))
+
+    def finish(self, kind):
+        self.state = kind
+        self.stop_finger_poll()
+        self.cancel_color_timer()
+        if kind == 'match':
+            self.set_border('green')
+            self.page.set_icon_name('object-select-symbolic')
+            self.page.set_title('Fingerprint matched')
+            if self.selected and self.selected != 'any':
+                desc = f'{finger_label(self.selected)} matched.'
+            else:
+                desc = 'An enrolled fingerprint matched.'
+            self.page.set_description(desc)
+            self.win.sounds.play('finished')
+        else:
+            self.set_border('red')
+            self.page.set_icon_name('dialog-warning-symbolic')
+            self.page.set_title('No match')
+            self.page.set_description(VERIFY_FATAL_TEXT['verify-no-match'])
+            self.win.sounds.play('error')
+        self.cleanup(self.show_button)
+
+    def fail(self, title, text):
+        self.state = 'failed'
+        self.stop_finger_poll()
+        self.cancel_color_timer()
+        self.set_border('red')
+        self.page.set_icon_name('dialog-warning-symbolic')
+        self.page.set_title(title)
+        self.page.set_description(text)
+        self.button.set_visible(False)
+        self.win.sounds.play('error')
+        self.cleanup(self.show_button)
+
+    def show_button(self):
+        if not self.leaving:
+            self.button.set_sensitive(True)
+            self.button.set_visible(True)
+
+    def cleanup(self, cb=None):
+        if cb is not None:
+            self.after_cleanup.append(cb)
+        if self.cleaning:
+            return
+        self.cleaning = True
+
+        def done():
+            self.cleaning = False
+            self.claim_inflight = False
+            if self.fp is not None:
+                self.fp.close()
+                self.fp = None
+            callbacks = self.after_cleanup
+            self.after_cleanup = []
+            for f in callbacks:
+                f()
+
+        if self.fp is None or not self.fp.claimed:
+            done()
+            return
+
+        def stopped(*_):
+            if self.fp is not None:
+                self.fp.release(lambda *_: done())
+            else:
+                done()
+
+        self.fp.verify_stop(stopped)
+
+    def leave(self):
+        self.leaving = True
+        self.stop_finger_poll()
+        self.cancel_color_timer()
+        self.win.set_frame_color(None)
+        if self.cleaning:
+            return
+        if self.fp is not None and self.fp.claimed:
+            self.cleanup()
+        elif not self.claim_inflight and self.fp is not None:
+            self.fp.close()
+            self.fp = None
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title='Sensor calibration')
@@ -935,6 +2159,17 @@ class Window(Adw.ApplicationWindow):
             row.connect('activated', lambda _r, f=flow: self.nav.push(f(self)))
             group.add(row)
         home.add(group)
+        fp_group = Adw.PreferencesGroup(title='Fingerprint')
+        fp_row = Adw.ActionRow(
+            title='Fingerprints',
+            subtitle='Add or remove fingerprints used to unlock the phone.',
+            activatable=True)
+        fp_row.add_prefix(Gtk.Image.new_from_icon_name('auth-fingerprint-symbolic'))
+        fp_row.add_suffix(Gtk.Image.new_from_icon_name('go-next-symbolic'))
+        fp_row.connect('activated',
+                       lambda _r: self.nav.push(FingerprintPage(self)))
+        fp_group.add(fp_row)
+        home.add(fp_group)
         tests = Adw.PreferencesGroup(title='Sensor test')
         for title, sub, icon, page in (
             ('IR blaster', 'Send a burst to watch through another camera.',
@@ -942,6 +2177,8 @@ class Window(Adw.ApplicationWindow):
             ('Rotation', 'What auto-rotate sees.', 'screen-rotate-symbolic', RotationTest),
             ('Compass', 'A needle that should point north.',
              'find-location-symbolic', CompassTest),
+            ('Fingerprint', 'Check that an enrolled finger verifies.',
+             'auth-fingerprint-symbolic', FingerprintTest),
         ):
             row = Adw.ActionRow(title=title, subtitle=sub, activatable=True)
             row.add_prefix(Gtk.Image.new_from_icon_name(icon))
@@ -956,15 +2193,24 @@ class Window(Adw.ApplicationWindow):
 
         overlay = Gtk.Overlay(child=self.nav)
         self.frame = Gtk.Box(hexpand=True, vexpand=True, can_target=False)
-        self.frame.add_css_class('measuring-frame')
         self.frame.set_visible(False)
         overlay.add_overlay(self.frame)
         self.set_content(overlay)
         self.connect('close-request', self.on_close)
 
+    def set_frame_color(self, color):
+        for name in ('measuring-frame', 'frame-green', 'frame-orange',
+                     'frame-red'):
+            self.frame.remove_css_class(name)
+        if color in ('green', 'orange', 'red'):
+            self.frame.add_css_class(f'frame-{color}')
+            self.frame.set_visible(True)
+        else:
+            self.frame.set_visible(False)
+
     def on_close(self, *_):
         page = self.nav.get_visible_page()
-        if isinstance(page, Flow):
+        if hasattr(page, 'leave'):
             page.leave()
         return False
 

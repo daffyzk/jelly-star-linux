@@ -37,7 +37,7 @@ Checked on the first phone, December 2026.
 | Notification LED | Works | Front RGB AW2033, red/green/blue:status for feedbackd; blue is dim. Yellow privacy light while a camera or the microphone records (`jelly-privacy-led`) |
 | Rear light strips | No | Lights up by hand, control not understood yet (docs/bringup-log.md) |
 | Hardware video decoding | Works | H.264 up to 1080p through GStreamer, see [docs/video-decoder.md](docs/video-decoder.md) |
-| Fingerprint (Sunwave SW8233) | No | Research only: the sensor is reachable through the TEE, no matching yet |
+| Fingerprint (Sunwave SW8233) | Experimental | Sensor read through the TEE and lock-screen PAM prototype work; the current correlation matcher falsely accepts other fingers, see [docs/fingerprint.md](docs/fingerprint.md) |
 | Mobile data, calls, SMS | Not attempted | The Zinwa port has LTE data on the same SoC |
 | IR blaster | Partly | `/dev/lirc0` (pwm-ir-tx); signal verified, no device has answered yet |
 | Front camera | Works | IMX219 through our camsv raw capture driver (`kernel/modules/jelly-cam`); 8 MP stills, fixed focus. Our app jellycam (`apps/jellycam`), or libcamera's software ISP for other apps |
