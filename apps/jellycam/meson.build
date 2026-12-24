@@ -7,6 +7,7 @@ cc = meson.get_compiler('c')
 
 deps = [
   dependency('gtk4', version : '>= 4.12'),
+  dependency('gio-unix-2.0'),
   dependency('epoxy'),
   dependency('libjpeg'),
   dependency('libdrm'),	# drm_fourcc.h only

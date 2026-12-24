@@ -35,6 +35,11 @@ wait.
   not on the display's refresh: the preview only draws the newest one. So video keeps every
   frame (measured 59.4 fps at 720p60, 28-30 at 1080p30) and keeps recording with the screen
   off. A fence per camera buffer holds it back from the driver until the GPU has read it.
+- The camera is let go while nobody can see the preview: on another workspace (the
+  compositor marks the window suspended) or with the panel off (`bl_power`, polled each
+  second). The sensor, the capture block and the privacy LED go off and the phone can sleep;
+  the preview comes back when the window is shown again. A recording keeps going instead,
+  holding a logind sleep inhibitor until the file is written out.
 - Settings (gear, top right), kept in `~/.config/jellycam/settings.ini` (commented, editable):
   - photo: aspect 4:3 / 16:9 / 1:1, full or half resolution, JPEG quality;
   - exposure: white balance (auto or presets), ISO, shutter speed, EV; for photo and video;

@@ -2,12 +2,15 @@
 /* jellycam window: live preview, photo and video, settings, camera switch, last capture */
 #include "jellycam.h"
 
+#include <fcntl.h>
+#include <gio/gunixfdlist.h>
 #include <glib-unix.h>
 #include <signal.h>
 #include <gtk/gtk.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 struct app {
 	GtkApplication *gapp;
@@ -41,6 +44,13 @@ struct app {
 	double t_video, t_render;	/* debug: summed milliseconds over the last 30 frames */
 	unsigned t_n;
 	bool close_after;	/* close the window once it is */
+
+	/* background: the camera is let go while nobody can see it */
+	bool hidden;		/* the compositor suspended the window (other workspace) */
+	bool dark;		/* the panel is off (bl_power) */
+	bool paused;		/* the camera was stopped for one of the above */
+	guint dark_src;
+	int sleep_lock;		/* logind sleep inhibitor held while recording, or -1 */
 };
 
 static bool video_mode(const struct app *a)
@@ -231,6 +241,96 @@ static void restart_camera(struct app *a)
 	start_camera(a);
 }
 
+/*
+ * nobody sees the preview with the window on another workspace or the panel off: stop the
+ * stream so the sensor, the csi block and the privacy led go off and the phone can sleep.
+ * a recording keeps going (and holds off sleep, see rec_start); the camera is let go once it
+ * is written out.
+ */
+static void update_paused(struct app *a)
+{
+	bool away = a->hidden || a->dark;
+
+	if (away && a->running && !a->rec && !a->finishing) {
+		stop_camera(a);
+		a->paused = true;
+	} else if (!away && a->paused) {
+		a->paused = false;
+		start_camera(a);
+	}
+}
+
+static void state_changed(GObject *obj, GParamSpec *ps, gpointer data)
+{
+	struct app *a = data;
+	bool hidden = gdk_toplevel_get_state(GDK_TOPLEVEL(obj)) & GDK_TOPLEVEL_STATE_SUSPENDED;
+
+	(void)ps;
+	if (hidden != a->hidden) {
+		a->hidden = hidden;
+		update_paused(a);
+	}
+}
+
+/* the panel's bl_power: 0 lit, anything else off. polled, sysfs sends no change events */
+static bool panel_dark(void)
+{
+	char v[8] = { 0 };
+	int fd = open("/sys/class/backlight/backlight/bl_power", O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return false;
+	n = read(fd, v, sizeof(v) - 1);
+	close(fd);
+	return n > 0 && v[0] != '0';
+}
+
+static gboolean dark_poll(gpointer data)
+{
+	struct app *a = data;
+	bool dark = panel_dark();
+
+	if (dark != a->dark) {
+		a->dark = dark;
+		update_paused(a);
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+/* a logind "sleep" inhibitor in block mode: the phone stays awake while a video records */
+static void sleep_lock_take(struct app *a)
+{
+	g_autoptr(GDBusConnection) bus = NULL;
+	g_autoptr(GUnixFDList) fds = NULL;
+	g_autoptr(GVariant) r = NULL;
+	g_autoptr(GError) err = NULL;
+	gint32 h;
+
+	if (a->sleep_lock >= 0)
+		return;
+	bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
+	if (bus)
+		r = g_dbus_connection_call_with_unix_fd_list_sync(
+			bus, "org.freedesktop.login1", "/org/freedesktop/login1",
+			"org.freedesktop.login1.Manager", "Inhibit",
+			g_variant_new("(ssss)", "sleep", "jellycam", "recording video", "block"),
+			G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &fds, NULL, &err);
+	if (!r) {
+		fprintf(stderr, "jellycam: sleep inhibitor: %s\n", err ? err->message : "?");
+		return;
+	}
+	g_variant_get(r, "(h)", &h);
+	a->sleep_lock = g_unix_fd_list_get(fds, h, NULL);
+}
+
+static void sleep_lock_drop(struct app *a)
+{
+	if (a->sleep_lock >= 0)
+		close(a->sleep_lock);
+	a->sleep_lock = -1;
+}
+
 static void saved(const char *path, void *thumb, int tw, int th, void *user)
 {
 	struct app *a = user;
@@ -399,11 +499,15 @@ static void rec_done(const char *path, void *user)
 		a->last_path = g_strdup(path);
 	}
 	a->finishing = false;
+	sleep_lock_drop(a);
 	set_busy(a, false);
 	gtk_widget_remove_css_class(a->shutter, "finishing");
 	show_msg(a, m, 3);
-	if (a->close_after)
+	if (a->close_after) {
 		gtk_window_destroy(GTK_WINDOW(a->win));
+		return;
+	}
+	update_paused(a);
 }
 
 static void rec_stop(struct app *a)
@@ -441,6 +545,7 @@ static void rec_start(struct app *a)
 	gtk_label_set_text(GTK_LABEL(a->timer), "00:00");
 	gtk_widget_set_visible(a->timer, TRUE);
 	a->timer_src = g_timeout_add(500, tick, a);
+	sleep_lock_take(a);
 	gtk_widget_add_css_class(a->shutter, "recording");
 	set_busy(a, true);
 }
@@ -1007,6 +1112,9 @@ static void activate(GtkApplication *gapp, gpointer data)
 	 */
 	gdk_toplevel_inhibit_system_shortcuts(
 		GDK_TOPLEVEL(gtk_native_get_surface(GTK_NATIVE(a->win))), NULL);
+	g_signal_connect(gtk_native_get_surface(GTK_NATIVE(a->win)), "notify::state",
+			 G_CALLBACK(state_changed), a);
+	a->dark_src = g_timeout_add_seconds(1, dark_poll, a);
 }
 
 int main(int argc, char **argv)
@@ -1014,6 +1122,7 @@ int main(int argc, char **argv)
 	struct app a = { 0 };
 	int r;
 
+	a.sleep_lock = -1;
 	/* the mali g57 has no vulkan driver: skip gtk's vulkan probe and its warnings */
 	g_setenv("GDK_DISABLE", "vulkan", FALSE);
 	a.debug = getenv("JELLYCAM_DEBUG") != NULL;
