@@ -1137,3 +1137,112 @@ Working images kept: `out/boot-jellystar-stageA-telnet.img`, `out/boot-jellystar
   and the frame clock is unreliable), and restarts it when visible again. Recording keeps
   running and holds a logind sleep block inhibitor. Tested by the user: LED off on switch
   away and on power key, preview back on return. Recording-while-dark path not yet tested.
+
+### Sleep drain: who blocks the spm (2026-12-24)
+
+Read-only look at the spm registers (0x10006000; offsets and bit names from mediatek's gpl
+kernel, lpm/modules/include/mt6789/spm_reg.h and modules/debug/mt6789/lpm_logger.c):
+
+- The last spm sleep never reached the deepest state (debug flag bit "26M sleep" clear,
+  26 MHz off time 0).
+- Live resource requests (SRC_REQ_STA_0..4): **MD_0 asserts all five** (srcclkena, infra,
+  apsrc, vrf18, ddren), MD_1 srcclkena, CONN srcclkena, UFS srcclkena/infra/vrf18, plus the
+  normal awake ones (mcupm, sspm, spm sw).
+- SPM_SRC_MASK = 0xfc12f41f: MD_0's five requests are honoured (bits 0-4 set), MD_1's masked,
+  CONN srcclkena honoured.
+- The md power domain is already off (genpd turned it off as unused) and
+  INFRA_AO_MD_SRCCLKENA (0x10000f0c) is 0, yet the requests stay asserted.
+
+Why: the bootloader starts the modem into its boot rom (MD_LK_BOOT_UP). The stock ccci driver
+waits for "BROM PASS" at first boot and then always runs md_cd_power_off: md mtcmos off and the
+tf-a call MTK_SIP_KERNEL_CCCI_CONTROL(MD_FLIGHT_MODE_SET, 1) (0xc2000505, 7, 1). We never make
+that call, so the modem's requests (dram and 26 MHz included) keep the soc out of deep suspend.
+This alone explains ~90-100 mA in s2idle.
+
+The stock suspend driver also hands tf-a the spm interrupt at init
+(MT_SPM_SMC_UID_SET_PENDING_IRQ_INIT = 0xda020005, act set, the "mediatek,sleep" irq, SPI 255).
+
+Test module kernel/modules/jelly-spm (not installed yet): params flight=1 and spmirq=1 make the
+two calls; it always logs the spm status after each resume (deep or not, 26 MHz off time, wake
+reason, requests). Test plan once the phone is free: baseline, flight=1, flight=1 spmirq=1, each
+a timed rtcwake freeze with the charge delta.
+
+### Sleep drain: real blockers (2026-12-24, evening)
+- The earlier "last sleep 0.004 s, wake SYSTIMER" readings were wrong: normal idle (mcusys-off) also
+  runs the SPM and overwrites its status within milliseconds of resume. jelly-spm now reads the
+  registers in its noirq resume step. Real result: the SPM sleeps the whole suspend (120.7 s, woken
+  by the RTC EINT) but never turns the 26 MHz clock off ("NOT deep", 26M-off 0 s). Draw 113-119 mA.
+- Flight-mode call (CCCI 0xc2000505, MD_FLIGHT_MODE_SET) returns 0 but changes nothing.
+- The modem's requests are dropped with TF-A's suspend pwr_ctrl (spm_dbg SMC, uid
+  SUSPEND_PWR_CTRL=2, ids 48-52 = reg_md_0_*_mask_b set to 0, `mdmask=1`). SPM_SRC_MASK then
+  reads 0xfc12f400. Not enough on its own.
+- TF-A's condition check (spm_dbg BLOCK_DETAIL, same calls as stock lpm_logger) names clock gates
+  that are still on at suspend: uart1-3, spi1/3-7, msdc0, pwm, cpum, audio, audio26m, ssusb, spi0
+  and MMSYS (disp_mutex0, dsc_wrap0, postmask0, dsi). No resource-request users hold anything.
+- Root cause: the bootargs carry `clk_ignore_unused pd_ignore_unused` (inherited from the Q25
+  tree). Every clock and domain the bootloader left on stays on forever. Gating the unused infra
+  ones by hand (/dev/mem, set registers) removed them from the block list at runtime.
+- Still blocking after that: spi0 and ssusb (held by drivers), audio/cpum, pwm2-4, and the disp
+  domain, which stays on in suspend (14001000.mutex and 14013000.dsi have no runtime pm).
+- Next: drop both flags from the bootargs (needs a flash), then fix the drivers that keep
+  clocks or the disp domain on through suspend.
+
+### Dropping clk_ignore_unused / pd_ignore_unused: the display (2026-12-24)
+
+> Status: the display works without the two flags (patches 0015-0017), but the cameras still
+> need a clock that only clk_ignore_unused keeps on. Until that is found, the bootargs in patch
+> 0002 keep both flags, so sleep still does not reach the deep state.
+
+- First try (#72, both flags removed): backlight on, no image, `flip_done timed out` every 10 s.
+  The four `mm_smi_*` clocks were gated as unused: OVL reads the framebuffer through the display
+  SMI (larb0 -> smi_common_disp), whose nodes were disabled, and without an IOMMU nothing tied
+  OVL to them. The display had only worked on the bootloader's leftover clocks.
+- #74: smi_common_disp enabled, plus a drm change: an optional `mediatek,smi` phandle on a ddp
+  component adds a runtime-pm device link to it. Flip timeouts gone, screen still black.
+- Cause of the black screen: the same thing the video decoder hit with larb4. A larb resets
+  with the IOMMU bit set on every port. Without pd_ignore_unused the disp domain is switched off
+  at boot (unused until the drm module loads), larb0 resets, and OVL's physical addresses go into
+  an unconfigured IOMMU. The bootloader had cleared those bits, and pd_ignore_unused kept the
+  domain from ever resetting. The earlier "enabling smi_common_disp gives rainbow noise" note
+  (vdec work) was the clock half of the same problem.
+- #76: larb0 enabled, ovl0/rdma0 `mediatek,smi = <&larb0>` (the larb links to the common SMI),
+  and mtk-smi puts all ports in physical addressing after every power-up when no IOMMU bound the
+  larb (mainline only programs ports from the IOMMU bind and would dereference a NULL mmu mask).
+- Never read debugfs `clk/clk_summary` (or dri state) on these kernels: it reads registers of
+  powered-off blocks, stalls the bus, and then sshd and reboot hang.
+- #78 (larb0 fix) still black, with flip timeouts again: `irq 210/211: nobody cared, Disabling
+  IRQ` (OVL, RDMA) at 45 s after exactly 100000 interrupts. The bootloader leaves OVL/RDMA
+  interrupts enabled and pending (RDMA INT_ENABLE still read 0x1e). Mainline clears them in probe
+  before request_irq, but without the block's clock: once unused clocks are gated those writes
+  are dropped, the level irq stays asserted, every handler run returns IRQ_NONE (no vblank
+  callback yet) and the kernel disables the line, so no vblank ever arrives. Fix: enable the clock
+  around the clearing writes in mtk_disp_ovl/mtk_disp_rdma probe.
+- The display modules load from the initramfs inside the boot image (kernel/initramfs-modules.txt),
+  so a fixed mediatek-drm.ko needs a reflash; copying it to the rootfs does nothing.
+
+### Wi-Fi: switching networks and WPA3 (2026-12-25)
+
+- Drops and failed reconnects: the MediaTek driver brings up wlan0 and wlan1 in managed mode with
+  the same MAC (plus p2p0 and ap0). iwd drove both, so two stations with one MAC joined the same
+  access point and it kept deauthenticating one of them (reason 10003). Fix:
+  `rootfs/etc/systemd/system/iwd.service.d/jelly-wlan0.conf` starts iwd with `-i wlan0`.
+  After that: WPA3 network joined first try, no drops.
+- "Wrong password" on a new network: two separate causes.
+  1. A NetworkManager profile created by a failed attempt keeps failing: NM asks for its secret
+     with REQUEST_NEW (flags 0x7), ignores the stored PSK and needs a secret agent that isn't
+     there. Deleting the profile and adding it again works: NM then mirrors it into
+     /var/lib/iwd/<ssid>.psk and iwd never asks. Not fixed in code yet.
+  2. Some WPA2/WPA3 mixed routers (seen: an ISP router whose RSN element lists the group management
+     cipher explicitly) fail WPA3. SAE itself succeeds (iwd does it through the driver's
+     external-auth path), but the router rejects the association request that the driver
+     builds itself: "Assoc Req was rejected ... Status Code = 1". The driver strips iwd's RSN
+     element and writes its own (AKM SAE, MFPC, no PMKID: "Do not apply PMKID in RSNIE if auth
+     type is SAE"). Other WPA3 routers accept it. Cause not found yet. iwd can't be told to use
+     WPA2 instead: its SaeDisable quirk matches on driver name and sees this driver as "(null)".
+- iwd's PMKSA cache hides SAE problems on known networks ("Skipping SAE by using PMKSA cache").
+  Test WPA3 on a network the phone has never joined.
+- Fix used (2026-12-25): NetworkManager now runs Wi-Fi through wpa_supplicant instead of iwd
+  (tools/jelly-omamobile-setup.sh). wpa_supplicant follows the profile's key-mgmt, so a wpa-psk
+  profile joins a mixed router as WPA2. That router connected in 6 s. NM keeps wlan1,
+  p2p0 and ap0 unmanaged, so the duplicate-MAC problem stays solved without the iwd drop-in.
+  WPA3 through this driver still has the association bug above; open item.

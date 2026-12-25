@@ -39,6 +39,31 @@ void mtk_dec_init_ctx_pm(struct mtk_vcodec_ctx *ctx)
 static struct clk *jelly_mm_bus_clk;
 static void jelly_mm_bus_init(void);
 
+/*
+ * the block reaches memory through the display's smi_common, and without an iommu nothing else
+ * keeps its clocks running while the display is idle (the bootloader's clocks used to, with
+ * clk_ignore_unused). link to the "mediatek,smi" node: it is resumed whenever this device is.
+ */
+static int jelly_vdec_link_smi(struct device *dev)
+{
+	struct device_node *np = of_parse_phandle(dev->of_node, "mediatek,smi", 0);
+	struct platform_device *smi;
+	struct device_link *link;
+
+	if (!np)
+		return 0;
+	smi = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!smi || !smi->dev.driver) {
+		if (smi)
+			put_device(&smi->dev);
+		return -EPROBE_DEFER;
+	}
+	link = device_link_add(dev, &smi->dev, DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER);
+	put_device(&smi->dev);
+	return link ? 0 : -EINVAL;
+}
+
 int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
 {
 	int ret = 0;
@@ -153,6 +178,8 @@ int mtk_vcodec_init_dec_pm(struct mtk_vcodec_dev *mtkdev)
 	 * (mtk_vcodec_dec_clock_on/off take and drop a runtime pm reference). holding it
 	 * for the whole time the driver was bound cost about 36 mA with the screen off.
 	 */
+	if (jelly_vdec_link_smi(&pdev->dev))
+		dev_warn(&pdev->dev, "jelly: no smi link, decoding with the screen off may stall\n");
 	pm_runtime_enable(&pdev->dev);
 	jelly_mm_bus_init();
 #endif

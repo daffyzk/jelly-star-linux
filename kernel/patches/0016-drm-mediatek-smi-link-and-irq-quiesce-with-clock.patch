@@ -1,0 +1,105 @@
+Subject: drm/mediatek: link components to their SMI and quiesce irqs with the clock on
+
+Without an IOMMU nothing ties a DMA component to the SMI that carries its
+memory traffic, so its clocks only ran while the bootloader left them on.
+An optional mediatek,smi phandle on a ddp component now adds a runtime PM
+device link, so the SMI resumes whenever the component does.
+
+OVL and RDMA probe clear interrupt enable/status left by the bootloader
+before requesting their irq, but without enabling the block's clock. With
+unused clocks gated those writes are lost, the level irq stays asserted,
+the handler returns IRQ_NONE (no vblank callback yet) and the kernel
+disables the line after 100000 spurious interrupts: no vblank, no picture.
+Enable the clock around the clearing writes.
+---
+--- a/drivers/gpu/drm/mediatek/mtk_ddp_comp.c
++++ b/drivers/gpu/drm/mediatek/mtk_ddp_comp.c
+@@ -635,6 +635,36 @@
+ 	clk_put(clk);
+ }
+ 
++/*
++ * without an iommu nothing ties a dma component to the smi that carries its memory traffic, so
++ * the smi clocks only ran because the bootloader left them on. an optional "mediatek,smi"
++ * phandle adds a runtime pm link: the smi is resumed whenever the component is.
++ */
++static int mtk_ddp_comp_link_smi(struct device *dev, struct device_node *node)
++{
++	struct device_node *smi_node;
++	struct platform_device *smi;
++	struct device_link *link;
++
++	smi_node = of_parse_phandle(node, "mediatek,smi", 0);
++	if (!smi_node)
++		return 0;
++	smi = of_find_device_by_node(smi_node);
++	of_node_put(smi_node);
++	if (!smi || !smi->dev.driver) {
++		if (smi)
++			put_device(&smi->dev);
++		return -EPROBE_DEFER;
++	}
++	link = device_link_add(dev, &smi->dev, DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER);
++	put_device(&smi->dev);
++	if (!link) {
++		dev_err(dev, "cannot link to %pOF\n", node);
++		return -EINVAL;
++	}
++	return 0;
++}
++
+ int mtk_ddp_comp_init(struct device *dev, struct device_node *node, struct mtk_ddp_comp *comp,
+ 		      unsigned int comp_id)
+ {
+@@ -667,6 +697,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = mtk_ddp_comp_link_smi(comp->dev, node);
++	if (ret)
++		return ret;
++
+ 	if (type == MTK_DISP_AAL ||
+ 	    type == MTK_DISP_BLS ||
+ 	    type == MTK_DISP_CCORR ||
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -653,9 +653,18 @@
+ 	dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+ 
+ 	/* Disable and clear pending interrupts and leftover layers from bootloader */
++	/*
++	 * the bootloader can leave this block's interrupts enabled and pending. the writes below
++	 * only land while its clock runs; once unused clocks are gated they were dropped, the level
++	 * irq stayed asserted after request_irq and the kernel disabled it as spurious (no vblank).
++	 */
++	ret = clk_prepare_enable(priv->clk);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable clk\n");
+ 	writel(0x0, priv->regs + DISP_REG_OVL_INTEN);
+ 	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+ 	writel(0x0, priv->regs + DISP_REG_OVL_SRC_CON);
++	clk_disable_unprepare(priv->clk);
+ 
+ 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
+ 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);
+--- a/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_rdma.c
+@@ -349,8 +349,17 @@
+ 		return dev_err_probe(dev, ret, "Failed to get rdma fifo size\n");
+ 
+ 	/* Disable and clear pending interrupts */
++	/*
++	 * the bootloader can leave this block's interrupts enabled and pending. the writes below
++	 * only land while its clock runs; once unused clocks are gated they were dropped, the level
++	 * irq stayed asserted after request_irq and the kernel disabled it as spurious (no vblank).
++	 */
++	ret = clk_prepare_enable(priv->clk);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to enable clk\n");
+ 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_ENABLE);
+ 	writel(0x0, priv->regs + DISP_REG_RDMA_INT_STATUS);
++	clk_disable_unprepare(priv->clk);
+ 
+ 	ret = devm_request_irq(dev, irq, mtk_disp_rdma_irq_handler,
+ 			       IRQF_TRIGGER_NONE, dev_name(dev), priv);

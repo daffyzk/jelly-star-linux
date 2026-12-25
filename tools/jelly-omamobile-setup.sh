@@ -8,7 +8,7 @@
 set -euo pipefail
 say() { printf '==> %s\n' "$*"; }
 
-say "networkmanager drives wi-fi through iwd; usb0 stays with systemd-networkd"
+say "networkmanager drives wi-fi through wpa_supplicant; usb0 stays with systemd-networkd"
 mkdir -p /etc/NetworkManager/conf.d
 rm -f /etc/NetworkManager/conf.d/10-jelly-usb.conf
 cat > /etc/NetworkManager/conf.d/10-jelly-unmanaged.conf <<'EOF'
@@ -18,15 +18,14 @@ cat > /etc/NetworkManager/conf.d/10-jelly-unmanaged.conf <<'EOF'
 [keyfile]
 unmanaged-devices=interface-name:usb0;interface-name:wlan1;interface-name:p2p0;interface-name:ap0
 EOF
+# wpa_supplicant, not iwd: with this driver iwd always picks wpa3 (sae) on mixed wpa2/wpa3
+# networks and some routers reject the association the driver builds after sae, which shows up
+# as "wrong password". wpa_supplicant follows the profile's key-mgmt, so wpa-psk means wpa2.
 cat > /etc/NetworkManager/conf.d/20-jelly-iwd.conf <<'EOF'
 [device]
-wifi.backend=iwd
+wifi.backend=wpa_supplicant
 EOF
-# with nm in charge, iwd only does the radio side (nm runs dhcp and dns)
-cat > /etc/iwd/main.conf <<'EOF'
-[General]
-EnableNetworkConfiguration=false
-EOF
+systemctl disable --now iwd.service 2>/dev/null || true
 # carry iwd's saved wpa-psk networks over as nm profiles, without printing them
 mkdir -p /etc/NetworkManager/system-connections
 for f in /var/lib/iwd/*.psk; do

@@ -1,0 +1,40 @@
+Subject: arm64: dts: mediatek: jelly-star: enable the display SMI and larb0
+
+The bootargs no longer carry clk_ignore_unused and pd_ignore_unused (patch
+0002), which kept every bootloader clock and power domain on and so blocked
+the SPM from deep sleep. The display then needs its SMI path described:
+enable smi_common_disp and larb0 and point ovl0/rdma0 at larb0 with
+mediatek,smi.
+---
+--- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
+@@ -1035,11 +1035,29 @@
+ 	status = "okay";
+ };
+ 
++/*
++ * there is no iommu node. the display reaches memory through larb0 and smi_common_disp, and
++ * nothing else keeps their clocks running: they only ran because the bootloader left them on
++ * (clk_ignore_unused). larb0 also resets with the iommu bit set on its ports whenever the disp
++ * domain powers up, and the bootloader had cleared that (pd_ignore_unused kept the domain from
++ * ever resetting). mediatek,smi makes the drm driver resume larb0 (and through it the common smi)
++ * together with each component; the larb driver puts its ports in physical addressing.
++ */
++&smi_common_disp {
++	status = "okay";
++};
++
++&larb0 {
++	status = "okay";
++};
++
+ &ovl0 {
++	mediatek,smi = <&larb0>;
+ 	status = "okay";
+ };
+ 
+ &rdma0 {
++	mediatek,smi = <&larb0>;
+ 	status = "okay";
+ };
+ 

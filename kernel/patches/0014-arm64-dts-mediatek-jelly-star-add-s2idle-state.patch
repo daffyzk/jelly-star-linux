@@ -1,0 +1,61 @@
+Subject: arm64: dts: mediatek: jelly-star: add the stock s2idle idle state
+
+Suspend-to-idle stopped at the mcusys-off cpu state, so TF-A never ran
+the SPM system suspend and the phone drew about 95 mA asleep. The stock
+tree's s2idle state (psci 0x1011f01) is the one TF-A turns into a system
+suspend once the last cpu enters it. Its min-residency keeps the cpuidle
+governors from picking it, and s2idle always takes the deepest enabled
+state, so it is only entered while the system sleeps.
+---
+diff -urN a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts
+--- a/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts	2026-12-24 12:07:29.439057465 -0300
++++ b/arch/arm64/boot/dts/mediatek/mt6789-unihertz-jelly-star.dts	2026-12-24 12:07:29.485061837 -0300
+@@ -1191,6 +1191,12 @@
+ /*
+  * cpu idle: the core and cluster power-down states from the stock tree, entered through psci
+  * cpu_suspend (same tf-a as stock). mcusysoff needs the irq remain list from kernel/jelly-lpm; the system_* states are left out.
++ *
++ * s2idle is the stock tree's suspend state: entering psci state 0x1011f01 makes tf-a run the spm
++ * system suspend (dram self refresh, 26 mhz and vcore down) once the last cpu is in. its
++ * min-residency keeps the idle governors away from it, and suspend-to-idle always takes the
++ * deepest state, so it is only used while the system sleeps. without it s2idle stopped at
++ * mcusys-off and the phone drew about 95 mA asleep.
+  */
+ / {
+ 	cpus {
+@@ -1240,18 +1246,27 @@
+ 				exit-latency-us = <600>;
+ 				min-residency-us = <4000>;
+ 			};
++
++			s2idle: s2idle {
++				compatible = "arm,idle-state";
++				arm,psci-suspend-param = <0x01011f01>;
++				local-timer-stop;
++				entry-latency-us = <10000>;
++				exit-latency-us = <10000>;
++				min-residency-us = <0xffffffff>;
++			};
+ 		};
+ 	};
+ };
+ 
+-&cpu0 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
+-&cpu1 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
+-&cpu2 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
+-&cpu3 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
+-&cpu4 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
+-&cpu5 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff>; };
+-&cpu6 { cpu-idle-states = <&cpuoff_b &clusteroff_b &mcusysoff>; };
+-&cpu7 { cpu-idle-states = <&cpuoff_b &clusteroff_b &mcusysoff>; };
++&cpu0 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff &s2idle>; };
++&cpu1 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff &s2idle>; };
++&cpu2 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff &s2idle>; };
++&cpu3 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff &s2idle>; };
++&cpu4 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff &s2idle>; };
++&cpu5 { cpu-idle-states = <&cpuoff_l &clusteroff_l &mcusysoff &s2idle>; };
++&cpu6 { cpu-idle-states = <&cpuoff_b &clusteroff_b &mcusysoff &s2idle>; };
++&cpu7 { cpu-idle-states = <&cpuoff_b &clusteroff_b &mcusysoff &s2idle>; };
+ 
+ /*
+  * video decoder: mediatek's vendor vcu (bridge to the vpud daemon) + vcodec decoder, built

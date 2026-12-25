@@ -1,7 +1,7 @@
 [Unit]
 Description=Jelly Star CONNSYS (wi-fi) power-on and firmware download
 After=systemd-modules-load.service local-fs.target
-Before=iwd.service network.target
+Before=iwd.service wpa_supplicant.service network.target
 Wants=network.target
 
 [Service]

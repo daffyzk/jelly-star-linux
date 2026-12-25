@@ -35,6 +35,7 @@
 #include <linux/of_clk.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <media/media-device.h>
@@ -1042,6 +1043,31 @@ static int jcam_get_irq(struct platform_device *pdev)
 	return irq ? irq : -EINVAL;
 }
 
+/*
+ * the block reaches memory through the display's smi_common, and without an iommu nothing else
+ * keeps its clocks running while the display is idle (the bootloader's clocks used to, with
+ * clk_ignore_unused). link to the "mediatek,smi" node: it is resumed whenever this device is.
+ */
+static int jcam_link_smi(struct device *dev)
+{
+	struct device_node *np = of_parse_phandle(dev->of_node, "mediatek,smi", 0);
+	struct platform_device *smi;
+	struct device_link *link;
+
+	if (!np)
+		return 0;
+	smi = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!smi || !smi->dev.driver) {
+		if (smi)
+			put_device(&smi->dev);
+		return -EPROBE_DEFER;
+	}
+	link = device_link_add(dev, &smi->dev, DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER);
+	put_device(&smi->dev);
+	return link ? 0 : -EINVAL;
+}
+
 static int jcam_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1105,6 +1131,10 @@ static int jcam_probe(struct platform_device *pdev)
 	ret = devm_request_irq(dev, jc->irq, jcam_irq, 0, "jelly-cam", jc);
 	if (ret)
 		return dev_err_probe(dev, ret, "request irq %d\n", jc->irq);
+
+	ret = jcam_link_smi(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "smi link\n");
 
 	pm_runtime_enable(dev);
 

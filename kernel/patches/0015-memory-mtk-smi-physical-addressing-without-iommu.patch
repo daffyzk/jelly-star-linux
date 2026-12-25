@@ -1,0 +1,32 @@
+Subject: memory: mtk-smi: put larb ports in physical addressing when no IOMMU is bound
+
+A larb resets with the MMU bit set on every port. Mainline only programs
+the ports from the IOMMU bind callback, and config_port dereferences the
+NULL mmu mask when no IOMMU bound the larb. The MT6789 has no IOMMU
+description, so masters (display, video decoder) use physical addresses:
+clear the MMU bit on every port after each power-up in that case.
+---
+--- a/drivers/memory/mtk-smi.c
++++ b/drivers/memory/mtk-smi.c
+@@ -261,6 +261,21 @@
+ 		writel_relaxed(larbostd[i], larb->base + SMI_LARB_OSTDL_PORTx(i));
+ 
+ 	/*
++	 * no iommu bound this larb (none described in the device tree): its ports reset with the
++	 * mmu bit set, so masters would issue untranslated physical addresses into an unconfigured
++	 * iommu. put every port in physical addressing after each power-up.
++	 */
++	if (!larb->mmu) {
++		for (i = 0; i < SMI_LARB_PORT_NR_MAX; i++) {
++			if (larbostd && !larbostd[i])
++				break;
++			reg = readl_relaxed(larb->base + SMI_LARB_NONSEC_CON(i));
++			writel_relaxed(reg & ~F_MMU_EN, larb->base + SMI_LARB_NONSEC_CON(i));
++		}
++		return 0;
++	}
++
++	/*
+ 	 * When mmu_en bits are in security world, the bank_sel still is in the
+ 	 * LARB_NONSEC_CON below. And the mmu_en bits of LARB_NONSEC_CON have no
+ 	 * effect in this case.
