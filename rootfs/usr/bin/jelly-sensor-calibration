@@ -28,6 +28,11 @@ A "Sensor test" section checks the results: the ir blaster (a burst to watch
 through another phone's camera), rotation (what iio-sensor-proxy reports, in
 all four corners), the compass (a needle, tilt compensated), and the
 fingerprint reader (an enrolled finger is verified through fprintd).
+
+"Sensor capture" records raw fingerprint touches (labelled: enrolled finger,
+other own fingers, someone else) for matcher work: it sets a label in
+/var/lib/jelly/fp-capture and runs fprintd verifies; the driver saves each
+touch to /var/lib/jelly/fp-raw/<label>/ (root only).
 """
 import glob
 import math
@@ -2134,6 +2139,242 @@ class FingerprintTest(Adw.NavigationPage):
             self.fp = None
 
 
+CAPTURE_LABEL_FILE = '/var/lib/jelly/fp-capture'
+CAPTURE_KINDS = (
+    ('genuine', 'My enrolled finger',
+     'The finger you unlock with. Move it a little between touches.'),
+    ('own-other', 'My other fingers',
+     'Fingers you did not enroll. Switch fingers every few touches.'),
+    ('other-person', 'Someone else',
+     'Another person\'s fingers. Any finger.'),
+)
+
+
+def write_capture_label(label):
+    """Turn the SW8233 driver's raw capture on (a label) or off ('')."""
+    try:
+        with open(CAPTURE_LABEL_FILE, 'w') as f:
+            f.write(label)
+    except OSError:
+        return False
+    return True
+
+
+class SensorCapture(FingerprintTest):
+    """Record raw fingerprint touches for matcher work.
+
+    While a label is set in /var/lib/jelly/fp-capture the SW8233 driver saves
+    every touch's raw threshold frames (and an empty-sensor sweep taken just
+    before it) to /var/lib/jelly/fp-raw/<label>/, readable by root only. Each
+    touch is a normal fprintd verify, so the record also gets the matcher's
+    score. Leaving the page turns recording off.
+    """
+
+    def __init__(self, win):
+        Adw.NavigationPage.__init__(self, title='Sensor capture')
+        self.win = win
+        self.fp = None
+        self.state = 'idle'
+        self.leaving = False
+        self.cleaning = False
+        self.claim_inflight = False
+        self.after_cleanup = []
+        self.selected = None
+        self.color_timer = 0
+        self.finger_timer = 0
+        self.last_finger = None
+        self.kind = CAPTURE_KINDS[0]
+        self.target = 20
+        self.done = 0
+        self.matches = 0
+        self.restarting = False
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        self.stack = Gtk.Stack()
+
+        setup = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(
+            title='Whose finger?',
+            description='Touches are saved raw on the phone (root only) to '
+                        'improve fingerprint matching. Nothing is uploaded.')
+        first = None
+        for kind in CAPTURE_KINDS:
+            row = Adw.ActionRow(title=kind[1], subtitle=kind[2],
+                                activatable=True)
+            check = Gtk.CheckButton()
+            if first is None:
+                first = check
+                check.set_active(True)
+            else:
+                check.set_group(first)
+            check.connect('toggled', self.on_kind, kind)
+            row.add_prefix(check)
+            row.set_activatable_widget(check)
+            group.add(row)
+        setup.add(group)
+        count_group = Adw.PreferencesGroup()
+        self.count_row = Adw.SpinRow.new_with_range(5, 60, 5)
+        self.count_row.set_title('Touches')
+        self.count_row.set_value(20)
+        count_group.add(self.count_row)
+        start = Gtk.Button(label='Start')
+        start.add_css_class('pill')
+        start.add_css_class('suggested-action')
+        start.set_halign(Gtk.Align.CENTER)
+        start.set_margin_top(12)
+        start.connect('clicked', lambda *_: self.begin())
+        count_group.add(start)
+        setup.add(count_group)
+        self.stack.add_named(setup, 'setup')
+
+        self.page = Adw.StatusPage(icon_name='auth-fingerprint-symbolic',
+                                   title='Sensor capture')
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      halign=Gtk.Align.CENTER)
+        self.button = Gtk.Button(label='Capture more')
+        self.button.add_css_class('pill')
+        self.button.add_css_class('suggested-action')
+        self.button.set_visible(False)
+        self.button.connect('clicked', lambda *_: self.back_to_setup())
+        box.append(self.button)
+        self.page.set_child(box)
+        self.stack.add_named(self.page, 'run')
+
+        view.set_content(self.stack)
+        self.set_child(view)
+        self.connect('hidden', lambda *_: self.leave())
+
+    def on_kind(self, check, kind):
+        if check.get_active():
+            self.kind = kind
+
+    def back_to_setup(self):
+        self.button.set_visible(False)
+        self.state = 'idle'
+        self.stack.set_visible_child_name('setup')
+
+    def begin(self):
+        if self.state != 'idle' or self.leaving:
+            return
+        self.target = int(self.count_row.get_value())
+        self.done = 0
+        self.matches = 0
+        self.stack.set_visible_child_name('run')
+        if not write_capture_label(self.kind[0]):
+            self.fail('Cannot record',
+                      f'{CAPTURE_LABEL_FILE} is not writable. Run '
+                      'systemd-tmpfiles --create, or reinstall.')
+            return
+        self.start()
+
+    def progress(self):
+        return f'Touch {self.done + 1} of {self.target}'
+
+    def tally(self):
+        if not self.done:
+            return ''
+        return f'\n\n{self.done} saved, {self.matches} matched.'
+
+    def on_claimed(self, ok, err):
+        super().on_claimed(ok, err)
+        if self.state == 'verifying':
+            self.page.set_title(self.progress())
+            self.page.set_description('Wait a moment…' + self.tally())
+
+    def on_finger(self, present, needed):
+        if self.leaving or self.state != 'verifying' or self.restarting:
+            return
+        if present:
+            self.cancel_color_timer()
+            self.set_border('orange')
+            self.page.set_title('Hold still')
+            self.page.set_description(
+                'Keep your finger on the sensor until it beeps.' + self.tally())
+        elif needed:
+            self.cancel_color_timer()
+            self.set_border(None)
+            self.page.set_title(self.progress())
+            self.page.set_description(
+                f'{self.kind[1]}: touch the sensor and hold until it beeps, '
+                'then lift.' + self.tally())
+
+    def on_signal(self, name, params):
+        if self.leaving or self.state != 'verifying' or name != 'VerifyStatus':
+            return
+        try:
+            result, done = params.unpack()
+        except Exception:
+            return
+        if result in ('verify-match', 'verify-no-match'):
+            self.done += 1
+            if result == 'verify-match':
+                self.matches += 1
+            self.win.sounds.play('tick')
+            self.flash_then_orange('green')
+            if self.done >= self.target:
+                self.finish_all()
+            else:
+                self.next_touch()
+            return
+        if not done and result in VERIFY_RETRY_TEXT:
+            self.page.set_title('Try again')
+            self.page.set_description(VERIFY_RETRY_TEXT[result] + self.tally())
+            self.flash_then_orange('red')
+            self.win.sounds.play('error')
+            return
+        if done and result in VERIFY_RETRY_TEXT:
+            self.win.sounds.play('error')
+            self.next_touch()
+            return
+        self.fail('That did not work',
+                  VERIFY_FATAL_TEXT.get(result, 'Verification failed.'))
+
+    def next_touch(self):
+        """End this verify and start the next one, keeping the claim."""
+        self.restarting = True
+        self.page.set_title('Lift your finger')
+        self.page.set_description('Saved.' + self.tally())
+
+        def started(ok, err):
+            self.restarting = False
+            self.last_finger = None
+            if self.leaving:
+                self.cleanup()
+            elif not ok:
+                self.fail('Could not continue', fprint_error_text(err))
+
+        def stopped(*_):
+            if self.leaving or self.fp is None:
+                self.restarting = False
+                return
+            self.fp.verify_start('any', started)
+
+        self.fp.verify_stop(stopped)
+
+    def finish_all(self):
+        write_capture_label('')
+        self.state = 'done'
+        self.stop_finger_poll()
+        self.cancel_color_timer()
+        self.set_border('green')
+        self.page.set_icon_name('object-select-symbolic')
+        self.page.set_title('Capture complete')
+        self.page.set_description(
+            f'{self.done} touches saved for "{self.kind[1]}", '
+            f'{self.matches} of them matched.')
+        self.win.sounds.play('finished')
+        self.cleanup(self.show_button)
+
+    def fail(self, title, text):
+        write_capture_label('')
+        super().fail(title, text)
+
+    def leave(self):
+        write_capture_label('')
+        super().leave()
+
+
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title='Sensor calibration')
@@ -2179,6 +2420,8 @@ class Window(Adw.ApplicationWindow):
              'find-location-symbolic', CompassTest),
             ('Fingerprint', 'Check that an enrolled finger verifies.',
              'auth-fingerprint-symbolic', FingerprintTest),
+            ('Sensor capture', 'Record raw fingerprint touches to improve matching.',
+             'media-record-symbolic', SensorCapture),
         ):
             row = Adw.ActionRow(title=title, subtitle=sub, activatable=True)
             row.add_prefix(Gtk.Image.new_from_icon_name(icon))
